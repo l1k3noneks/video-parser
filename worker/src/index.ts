@@ -77,7 +77,7 @@ export default {
       clientId = normalized
     }
     try {
-      return await handleRequest(request, createCloudflareRuntime(env), { clientId })
+      if((env as any).API_KEY&&new URL(request.url).pathname==='/api/parse'&&request.method!=='OPTIONS'&&request.headers.get('x-api-key')!==(env as any).API_KEY)return new Response('Unauthorized',{status:401,headers:CORS_HEADERS}); return await handleRequest(request, createCloudflareRuntime(env), { clientId })
     } catch {
       return workerPublicError(request, env, 500, 'INTERNAL_ERROR', '服务暂时异常，请稍后重试')
     }
