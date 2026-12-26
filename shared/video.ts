@@ -1,4 +1,4 @@
-export type Platform = 'douyin' | 'kuaishou' | 'xiaohongshu' | 'tiktok' | 'unknown'
+export type Platform = 'douyin' | 'kuaishou' | 'xiaohongshu' | 'tiktok' | 'x' | 'unknown'
 export type MediaType = 'video' | 'image'
 export const MAX_VIDEO_URL_ALTERNATIVES = 2
 
