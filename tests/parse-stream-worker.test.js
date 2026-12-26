@@ -112,7 +112,7 @@ test.each([
   expect(await response.json()).toEqual({
     success: true,
     data: final,
-    error: { code: '', message: '' },
+    error: { code: '', message: null },
   })
   expect(parseVideo).toHaveBeenCalledTimes(1)
   expect(parseVideo.mock.calls[0]).toHaveLength(3)

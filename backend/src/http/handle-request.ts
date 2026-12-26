@@ -152,8 +152,9 @@ async function handleParse(
       data: video,
       // The iOS shortcut reads error.message unconditionally and its
       // dictionary action errors when the key is absent, so success
-      // responses carry an empty error object.
-      error: { code: '', message: '' },
+      // responses carry error.message as null (an empty string still
+      // counts as "has any value" in its If condition).
+      error: { code: '', message: null },
       ...(claim ? { quota: claim.quota } : {}),
     } as { success: true; data: typeof video })
   } catch (error) {
