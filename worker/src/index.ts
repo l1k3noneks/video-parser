@@ -7,6 +7,7 @@ import {
   withDiagnostics,
 } from '@video-parser/backend/http'
 import { createCloudflareRuntime, type Env } from './cloudflare-runtime'
+import { constantTimeEqual, type GeoInfo } from '../../backend/src/uid/store'
 
 const IPV4_LITERAL =
   /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/
@@ -64,6 +65,30 @@ async function workerPublicError(
   return withDiagnostics(response, trace)
 }
 
+interface RequestCf {
+  country?: unknown
+  region?: unknown
+  city?: unknown
+  asn?: unknown
+  asOrganization?: unknown
+}
+
+/** Geo from Cloudflare's trusted request.cf; never from client headers/body. */
+function requestGeo(request: Request): GeoInfo | undefined {
+  const cf = (request as { cf?: RequestCf }).cf
+  if (!cf || typeof cf !== 'object') return undefined
+  const text = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() ? value.trim().slice(0, 128) : undefined
+  const geo: GeoInfo = {
+    country: text(cf.country),
+    region: text(cf.region),
+    city: text(cf.city),
+    asn: typeof cf.asn === 'number' && Number.isFinite(cf.asn) ? cf.asn : undefined,
+    asOrg: text(cf.asOrganization),
+  }
+  return Object.values(geo).some((value) => value !== undefined) ? geo : undefined
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     // Cloudflare sets this header at the edge. Never use the public X-Forwarded-For header.
@@ -77,7 +102,22 @@ export default {
       clientId = normalized
     }
     try {
-      if((env as any).API_KEY&&new URL(request.url).pathname==='/api/parse'&&request.method!=='OPTIONS'&&request.headers.get('x-api-key')!==(env as any).API_KEY)return new Response('Unauthorized',{status:401,headers:CORS_HEADERS}); return await handleRequest(request, createCloudflareRuntime(env), { clientId })
+      const pathname = new URL(request.url).pathname
+      // The shortcut key guards parse and register alike, so rotating the
+      // API_KEY secret disables old shortcut copies on both endpoints.
+      // Admin routes are deliberately not covered: they use x-admin-key only.
+      if (
+        env.API_KEY &&
+        (pathname === '/api/parse' || pathname === '/api/register') &&
+        request.method !== 'OPTIONS' &&
+        !constantTimeEqual(request.headers.get('x-api-key') ?? '', env.API_KEY)
+      ) {
+        return new Response('Unauthorized', { status: 401, headers: CORS_HEADERS })
+      }
+      return await handleRequest(request, createCloudflareRuntime(env), {
+        clientId,
+        geo: requestGeo(request),
+      })
     } catch {
       return workerPublicError(request, env, 500, 'INTERNAL_ERROR', '服务暂时异常，请稍后重试')
     }

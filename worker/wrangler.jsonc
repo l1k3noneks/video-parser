@@ -14,6 +14,14 @@
       "invocation_logs": false,
     },
   },
+  // No database_id on purpose: Workers Builds provisions the D1 database
+  // from this binding on deploy; the ID is only visible in the dashboard.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "video-parser-uid",
+    },
+  ],
   "ratelimits": [
     {
       "name": "PARSE_RATE_LIMITER",

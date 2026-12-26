@@ -1,0 +1,419 @@
+import type {
+  ActivityUpdate,
+  CityVisit,
+  UidListQuery,
+  UidOverviewCounts,
+  UidStatus,
+  UidStore,
+  UidUserPatch,
+  UidUserRecord,
+} from './store'
+
+/** Minimal structural slice of Cloudflare D1; avoids a workers-types dependency. */
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike
+  first<T = Record<string, unknown>>(): Promise<T | null>
+  all<T = Record<string, unknown>>(): Promise<{ results: T[] }>
+  run(): Promise<{ meta?: { changes?: number } }>
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike
+}
+
+type Row = Record<string, unknown>
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
+    uid TEXT PRIMARY KEY,
+    device_model TEXT,
+    device_name TEXT,
+    os_version TEXT,
+    first_ip TEXT,
+    last_ip TEXT,
+    country TEXT,
+    region TEXT,
+    city TEXT,
+    asn INTEGER,
+    as_org TEXT,
+    created_at INTEGER NOT NULL,
+    created_date TEXT NOT NULL,
+    last_active_at INTEGER NOT NULL,
+    last_active_date TEXT NOT NULL,
+    today_date TEXT NOT NULL,
+    today_count INTEGER NOT NULL DEFAULT 0,
+    total_count INTEGER NOT NULL DEFAULT 0,
+    bonus_count INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER,
+    status TEXT NOT NULL DEFAULT 'active',
+    is_owner INTEGER NOT NULL DEFAULT 0,
+    note TEXT,
+    fingerprints TEXT NOT NULL DEFAULT '[]',
+    city_history TEXT NOT NULL DEFAULT '[]',
+    flagged INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_users_first_ip_date ON users (first_ip, created_date)',
+  'CREATE INDEX IF NOT EXISTS idx_users_last_active_date ON users (last_active_date)',
+  'CREATE INDEX IF NOT EXISTS idx_users_today_date ON users (today_date)',
+]
+
+const USER_COLUMNS = [
+  'uid',
+  'device_model',
+  'device_name',
+  'os_version',
+  'first_ip',
+  'last_ip',
+  'country',
+  'region',
+  'city',
+  'asn',
+  'as_org',
+  'created_at',
+  'created_date',
+  'last_active_at',
+  'last_active_date',
+  'today_date',
+  'today_count',
+  'total_count',
+  'bonus_count',
+  'expires_at',
+  'status',
+  'is_owner',
+  'note',
+  'fingerprints',
+  'city_history',
+  'flagged',
+] as const
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
+}
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function parseFingerprints(value: unknown): string[] {
+  if (typeof value !== 'string') return []
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function parseCityHistory(value: unknown): CityVisit[] {
+  if (typeof value !== 'string') return []
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (item): item is CityVisit =>
+        !!item &&
+        typeof item === 'object' &&
+        typeof (item as CityVisit).city === 'string' &&
+        typeof (item as CityVisit).at === 'number',
+    )
+  } catch {
+    return []
+  }
+}
+
+function rowToUser(row: Row): UidUserRecord {
+  return {
+    uid: String(row.uid),
+    deviceModel: textOrNull(row.device_model),
+    deviceName: textOrNull(row.device_name),
+    osVersion: textOrNull(row.os_version),
+    firstIp: textOrNull(row.first_ip),
+    lastIp: textOrNull(row.last_ip),
+    country: textOrNull(row.country),
+    region: textOrNull(row.region),
+    city: textOrNull(row.city),
+    asn: typeof row.asn === 'number' ? row.asn : null,
+    asOrg: textOrNull(row.as_org),
+    createdAt: numberOr(row.created_at, 0),
+    createdDate: textOrNull(row.created_date) ?? '',
+    lastActiveAt: numberOr(row.last_active_at, 0),
+    lastActiveDate: textOrNull(row.last_active_date) ?? '',
+    todayDate: textOrNull(row.today_date) ?? '',
+    todayCount: numberOr(row.today_count, 0),
+    totalCount: numberOr(row.total_count, 0),
+    bonusCount: numberOr(row.bonus_count, 0),
+    expiresAt: typeof row.expires_at === 'number' ? row.expires_at : null,
+    status: row.status === 'banned' ? 'banned' : 'active',
+    isOwner: row.is_owner === 1,
+    note: textOrNull(row.note),
+    fingerprints: parseFingerprints(row.fingerprints),
+    cityHistory: parseCityHistory(row.city_history),
+    flagged: row.flagged === 1,
+  }
+}
+
+function userValues(user: UidUserRecord): unknown[] {
+  return [
+    user.uid,
+    user.deviceModel,
+    user.deviceName,
+    user.osVersion,
+    user.firstIp,
+    user.lastIp,
+    user.country,
+    user.region,
+    user.city,
+    user.asn,
+    user.asOrg,
+    user.createdAt,
+    user.createdDate,
+    user.lastActiveAt,
+    user.lastActiveDate,
+    user.todayDate,
+    user.todayCount,
+    user.totalCount,
+    user.bonusCount,
+    user.expiresAt,
+    user.status,
+    user.isOwner ? 1 : 0,
+    user.note,
+    JSON.stringify(user.fingerprints),
+    JSON.stringify(user.cityHistory),
+    user.flagged ? 1 : 0,
+  ]
+}
+
+/** Bind values shared by claim/touch activity updates (?1..?14). */
+function activityValues(activity: ActivityUpdate): unknown[] {
+  return [
+    activity.today,
+    activity.now,
+    activity.ip,
+    activity.geo?.country ?? null,
+    activity.geo?.region ?? null,
+    activity.geo?.city ?? null,
+    activity.geo?.asn ?? null,
+    activity.geo?.asOrg ?? null,
+    activity.device.deviceModel ?? null,
+    activity.device.deviceName ?? null,
+    activity.device.osVersion ?? null,
+    JSON.stringify(activity.fingerprints),
+    JSON.stringify(activity.cityHistory),
+    activity.flagged ? 1 : 0,
+  ]
+}
+
+const ACTIVITY_SET = `
+  last_active_at = ?2,
+  last_active_date = ?1,
+  last_ip = ?3,
+  country = COALESCE(?4, country),
+  region = COALESCE(?5, region),
+  city = COALESCE(?6, city),
+  asn = COALESCE(?7, asn),
+  as_org = COALESCE(?8, as_org),
+  device_model = COALESCE(?9, device_model),
+  device_name = COALESCE(?10, device_name),
+  os_version = COALESCE(?11, os_version),
+  fingerprints = ?12,
+  city_history = ?13,
+  flagged = ?14`
+
+const PATCH_COLUMNS: Record<keyof UidUserPatch, string> = {
+  expiresAt: 'expires_at',
+  bonusCount: 'bonus_count',
+  todayDate: 'today_date',
+  todayCount: 'today_count',
+  status: 'status',
+  note: 'note',
+  isOwner: 'is_owner',
+}
+
+function escapeLike(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')
+}
+
+/**
+ * D1-backed UidStore. Tables are created lazily at runtime
+ * (CREATE TABLE IF NOT EXISTS) so provisioning the database binding is the
+ * only deployment step; there is no migration to run.
+ */
+const storeCache = new WeakMap<D1DatabaseLike, UidStore>()
+
+export function createD1UidStore(db: D1DatabaseLike): UidStore {
+  const cached = storeCache.get(db)
+  if (cached) return cached
+  const store = buildD1UidStore(db)
+  storeCache.set(db, store)
+  return store
+}
+
+function buildD1UidStore(db: D1DatabaseLike): UidStore {
+  let schemaReady: Promise<void> | undefined
+  const ensureSchema = (): Promise<void> => {
+    schemaReady ??= (async () => {
+      for (const statement of SCHEMA_STATEMENTS) {
+        await db.prepare(statement).run()
+      }
+    })().catch((error: unknown) => {
+      schemaReady = undefined
+      throw error
+    })
+    return schemaReady
+  }
+
+  return {
+    async getEnforceQuota() {
+      await ensureSchema()
+      const row = await db
+        .prepare("SELECT value FROM settings WHERE key = 'enforce_quota'")
+        .first<Row>()
+      return row?.value === '1'
+    },
+    async setEnforceQuota(value) {
+      await ensureSchema()
+      await db
+        .prepare(
+          `INSERT INTO settings (key, value) VALUES ('enforce_quota', ?1)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .bind(value ? '1' : '0')
+        .run()
+    },
+    async createUser(record, ipDailyLimit) {
+      await ensureSchema()
+      const placeholders = USER_COLUMNS.map((_, index) => `?${index + 1}`).join(', ')
+      const limitParam = USER_COLUMNS.length + 1
+      try {
+        const result = await db
+          .prepare(
+            `INSERT INTO users (${USER_COLUMNS.join(', ')})
+             SELECT ${placeholders}
+             WHERE (SELECT COUNT(*) FROM users WHERE first_ip = ?5 AND created_date = ?13) < ?${limitParam}`,
+          )
+          .bind(...userValues(record), ipDailyLimit)
+          .run()
+        return (result.meta?.changes ?? 0) > 0
+      } catch (error) {
+        // A uid primary-key collision is reported as "not created" so the
+        // caller can retry with a fresh uid; anything else is a real failure.
+        if (error instanceof Error && /unique|constraint/i.test(error.message)) return false
+        throw error
+      }
+    },
+    async getUser(uid) {
+      await ensureSchema()
+      const row = await db.prepare('SELECT * FROM users WHERE uid = ?1').bind(uid).first<Row>()
+      return row ? rowToUser(row) : null
+    },
+    async tryClaimParse(uid, limit, activity) {
+      await ensureSchema()
+      const row = await db
+        .prepare(
+          `UPDATE users SET
+             today_count = CASE WHEN today_date = ?1 THEN today_count + 1 ELSE 1 END,
+             today_date = ?1,
+             total_count = total_count + 1,
+             ${ACTIVITY_SET}
+           WHERE uid = ?15
+             AND (?16 IS NULL OR (CASE WHEN today_date = ?1 THEN today_count ELSE 0 END) < ?16)
+           RETURNING *`,
+        )
+        .bind(...activityValues(activity), uid, limit)
+        .first<Row>()
+      return row ? rowToUser(row) : null
+    },
+    async touchActivity(uid, activity) {
+      await ensureSchema()
+      await db
+        .prepare(`UPDATE users SET ${ACTIVITY_SET} WHERE uid = ?15`)
+        .bind(...activityValues(activity), uid)
+        .run()
+    },
+    async refundParse(uid, claimDate) {
+      await ensureSchema()
+      await db
+        .prepare(
+          `UPDATE users SET
+             total_count = MAX(total_count - 1, 0),
+             today_count = CASE WHEN today_date = ?2 THEN MAX(today_count - 1, 0) ELSE today_count END
+           WHERE uid = ?1`,
+        )
+        .bind(uid, claimDate)
+        .run()
+    },
+    async patchUser(uid, patch) {
+      await ensureSchema()
+      const entries = Object.entries(patch).filter(([, value]) => value !== undefined)
+      if (entries.length === 0) {
+        const row = await db.prepare('SELECT * FROM users WHERE uid = ?1').bind(uid).first<Row>()
+        return row ? rowToUser(row) : null
+      }
+      const assignments = entries
+        .map(([key], index) => `${PATCH_COLUMNS[key as keyof UidUserPatch]} = ?${index + 1}`)
+        .join(', ')
+      const values = entries.map(([key, value]) => (key === 'isOwner' ? (value ? 1 : 0) : value))
+      const row = await db
+        .prepare(`UPDATE users SET ${assignments} WHERE uid = ?${entries.length + 1} RETURNING *`)
+        .bind(...values, uid)
+        .first<Row>()
+      return row ? rowToUser(row) : null
+    },
+    async overview(today, now): Promise<UidOverviewCounts> {
+      await ensureSchema()
+      const row = await db
+        .prepare(
+          `SELECT
+             COUNT(*) AS total_users,
+             COALESCE(SUM(CASE WHEN last_active_date = ?1 THEN 1 ELSE 0 END), 0) AS active_today,
+             COALESCE(SUM(CASE WHEN today_date = ?1 THEN today_count ELSE 0 END), 0) AS parses_today,
+             COALESCE(SUM(CASE WHEN expires_at IS NOT NULL AND expires_at > ?2 THEN 1 ELSE 0 END), 0) AS paid_users
+           FROM users`,
+        )
+        .bind(today, now)
+        .first<Row>()
+      return {
+        totalUsers: numberOr(row?.total_users, 0),
+        activeToday: numberOr(row?.active_today, 0),
+        parsesToday: numberOr(row?.parses_today, 0),
+        paidUsers: numberOr(row?.paid_users, 0),
+      }
+    },
+    async listUsers(query: UidListQuery) {
+      await ensureSchema()
+      const conditions: string[] = []
+      const values: unknown[] = []
+      if (query.status) {
+        values.push(query.status satisfies UidStatus)
+        conditions.push(`status = ?${values.length}`)
+      }
+      const needle = query.q?.trim()
+      if (needle) {
+        values.push(`%${escapeLike(needle)}%`)
+        const param = `?${values.length}`
+        conditions.push(
+          `(uid LIKE ${param} ESCAPE '\\' OR device_name LIKE ${param} ESCAPE '\\' OR note LIKE ${param} ESCAPE '\\' OR city LIKE ${param} ESCAPE '\\')`,
+        )
+      }
+      const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+      const countRow = await db
+        .prepare(`SELECT COUNT(*) AS total FROM users ${where}`)
+        .bind(...values)
+        .first<Row>()
+      const offset = (query.page - 1) * query.pageSize
+      const { results } = await db
+        .prepare(
+          `SELECT * FROM users ${where}
+           ORDER BY last_active_at DESC, created_at DESC
+           LIMIT ?${values.length + 1} OFFSET ?${values.length + 2}`,
+        )
+        .bind(...values, query.pageSize, offset)
+        .all<Row>()
+      return { items: results.map(rowToUser), total: numberOr(countRow?.total, 0) }
+    },
+  }
+}

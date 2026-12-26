@@ -2,7 +2,7 @@ import type { ApiResponse } from '../types/video'
 
 export const CORS_HEADERS: Readonly<Record<string, string>> = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type, Range',
+  'Access-Control-Allow-Headers': 'Content-Type, Range, x-api-key, x-admin-key',
   'Access-Control-Expose-Headers': 'Retry-After',
   'Cache-Control': 'no-store',
   'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',

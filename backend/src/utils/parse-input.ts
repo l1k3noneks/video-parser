@@ -1,16 +1,20 @@
 import { MAX_PARSE_BODY_BYTES, MAX_PARSE_INPUT_LENGTH } from '../../../shared/parse-request.mjs'
 import { AppError } from '../errors/app-error'
+import { cleanDeviceInfo, cleanText, type DeviceInfo } from '../uid/store'
 
-export async function readParseInput(request: Request): Promise<string> {
-  const contentType = request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
-  if (contentType !== 'application/json' && contentType !== 'application/x-www-form-urlencoded') {
-    throw new AppError('INVALID_CONTENT_TYPE', '请使用 JSON 或表单格式提交分享链接', 415)
-  }
-  if (Number(request.headers.get('Content-Length')) > MAX_PARSE_BODY_BYTES) {
+export interface ParseRequestInput {
+  input: string
+  uid?: string
+  device: DeviceInfo
+}
+
+/** Read a request body as text with a hard byte cap; shared by JSON endpoints. */
+export async function readBodyText(request: Request, maxBytes: number): Promise<string> {
+  if (Number(request.headers.get('Content-Length')) > maxBytes) {
     void request.body?.cancel().catch(() => {})
     throw new AppError('INPUT_TOO_LARGE', '输入内容过长，请只粘贴作品分享链接', 413)
   }
-  if (!request.body) throw new AppError('INVALID_INPUT', '请输入作品分享链接')
+  if (!request.body) return ''
   const reader = request.body.getReader()
   const decoder = new TextDecoder()
   let text = ''
@@ -24,7 +28,7 @@ export async function readParseInput(request: Request): Promise<string> {
         break
       }
       size += value.byteLength
-      if (size > MAX_PARSE_BODY_BYTES) {
+      if (size > maxBytes) {
         throw new AppError('INPUT_TOO_LARGE', '输入内容过长，请只粘贴作品分享链接', 413)
       }
       text += decoder.decode(value, { stream: true })
@@ -38,10 +42,32 @@ export async function readParseInput(request: Request): Promise<string> {
     if (!complete) void reader.cancel().catch(() => {})
     reader.releaseLock()
   }
+  return text
+}
+
+/**
+ * Parse request body: the share link plus optional uid/device fields sent by
+ * newer shortcut versions. Legacy bodies (url only) behave exactly as before.
+ */
+export async function readParseRequest(request: Request): Promise<ParseRequestInput> {
+  const contentType = request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+  if (contentType !== 'application/json' && contentType !== 'application/x-www-form-urlencoded') {
+    throw new AppError('INVALID_CONTENT_TYPE', '请使用 JSON 或表单格式提交分享链接', 415)
+  }
+  if (!request.body) throw new AppError('INVALID_INPUT', '请输入作品分享链接')
+  const text = await readBodyText(request, MAX_PARSE_BODY_BYTES)
   let input: unknown
+  let fields: Record<string, unknown> = {}
   if (contentType === 'application/x-www-form-urlencoded') {
-    const values = new URLSearchParams(text).getAll('url')
+    const params = new URLSearchParams(text)
+    const values = params.getAll('url')
     if (values.length === 1) input = values[0]
+    fields = {
+      uid: params.get('uid') ?? undefined,
+      deviceModel: params.get('deviceModel') ?? undefined,
+      deviceName: params.get('deviceName') ?? undefined,
+      osVersion: params.get('osVersion') ?? undefined,
+    }
   } else {
     let body: unknown
     try {
@@ -49,7 +75,10 @@ export async function readParseInput(request: Request): Promise<string> {
     } catch {
       throw new AppError('INVALID_INPUT', '请求内容格式不正确，请重新提交分享链接')
     }
-    if (body && typeof body === 'object' && !Array.isArray(body) && 'url' in body) input = body.url
+    if (body && typeof body === 'object' && !Array.isArray(body)) {
+      fields = body as Record<string, unknown>
+      if ('url' in body) input = fields.url
+    }
   }
   if (typeof input !== 'string' || !input.trim()) {
     throw new AppError('INVALID_INPUT', '请输入有效的作品分享链接或分享文案')
@@ -57,5 +86,13 @@ export async function readParseInput(request: Request): Promise<string> {
   if (input.length > MAX_PARSE_INPUT_LENGTH) {
     throw new AppError('INPUT_TOO_LARGE', '输入内容过长，请只粘贴作品分享链接', 413)
   }
-  return input.trim()
+  return {
+    input: input.trim(),
+    uid: cleanText(fields.uid, 256),
+    device: cleanDeviceInfo(fields),
+  }
+}
+
+export async function readParseInput(request: Request): Promise<string> {
+  return (await readParseRequest(request)).input
 }

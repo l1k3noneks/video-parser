@@ -1,0 +1,591 @@
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { handleRequest } from '../backend/src/http/handle-request.ts'
+import { createD1UidStore } from '../backend/src/uid/d1-store.ts'
+import { createMemoryUidStore } from '../backend/src/uid/memory-store.ts'
+import worker from '../worker/src/index.ts'
+
+const ADMIN_KEY = 'test-admin-key'
+const SOURCE = 'https://www.douyin.com/video/123'
+// 2026-12-27 12:00 Asia/Shanghai
+const NOON = Date.UTC(2026, 11, 27, 4, 0, 0)
+
+let now
+let store
+let upstreamFails
+
+function runtime(overrides = {}) {
+  return {
+    version: { runtime: 'node', id: 'uid-test' },
+    rateLimit: async () => ({ status: 'allowed' }),
+    uidStore: store,
+    adminKey: ADMIN_KEY,
+    now: () => now,
+    ...overrides,
+  }
+}
+
+function context(overrides = {}) {
+  return {
+    clientId: '192.0.2.1',
+    geo: { country: 'CN', region: 'Guangdong', city: 'Shenzhen', asn: 12345, asOrg: 'Example ISP' },
+    ...overrides,
+  }
+}
+
+async function call(path, { method = 'GET', body, headers = {}, ctx, rt } = {}) {
+  const response = await handleRequest(
+    new Request('https://api.example' + path, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+    }),
+    rt ?? runtime(),
+    ctx ?? context(),
+  )
+  const text = await response.text()
+  let json
+  try {
+    json = JSON.parse(text)
+  } catch {
+    json = undefined
+  }
+  return { status: response.status, json, text, headers: response.headers }
+}
+
+const register = (
+  body = { deviceModel: 'iPhone16,2', deviceName: 'Test iPhone', osVersion: '18.0' },
+  ctx,
+) => call('/api/register', { method: 'POST', body, ctx })
+
+const parse = (extra = {}, ctx) =>
+  call('/api/parse', { method: 'POST', body: { url: SOURCE, ...extra }, ctx })
+
+const admin = (path, { method = 'GET', body, headers = {} } = {}) =>
+  call(path, { method, body, headers: { 'x-admin-key': ADMIN_KEY, ...headers } })
+
+async function registerUid(ctx) {
+  const { status, json } = await register(undefined, ctx)
+  expect(status).toBe(200)
+  return json.data.uid
+}
+
+async function setEnforce(value) {
+  const { status, json } = await admin('/api/admin/settings', {
+    method: 'POST',
+    body: { enforceQuota: value },
+  })
+  expect(status).toBe(200)
+  expect(json.data.enforceQuota).toBe(value)
+}
+
+beforeEach(() => {
+  now = NOON
+  store = createMemoryUidStore()
+  upstreamFails = false
+  vi.spyOn(console, 'info').mockImplementation(() => {})
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  global.fetch = async () => {
+    if (upstreamFails) return Response.json({}, { status: 200 })
+    return Response.json({
+      aweme_detail: {
+        aweme_id: '123',
+        desc: 'test',
+        author: { nickname: 'author' },
+        video: {
+          play_addr: { url_list: ['https://v.douyinvod.com/video.mp4'] },
+          cover: { url_list: ['https://p.douyinpic.com/cover.jpg'] },
+        },
+      },
+    })
+  }
+})
+afterEach(() => vi.restoreAllMocks())
+
+describe('registration', () => {
+  test('issues an unguessable uid and records device + geo', async () => {
+    const { status, json } = await register()
+    expect(status).toBe(200)
+    expect(json.success).toBe(true)
+    expect(json.data.uid).toMatch(/^[A-Za-z0-9_-]{32,}$/)
+    expect(json.data.freeDailyQuota).toBe(10)
+
+    const detail = await admin('/api/admin/users/' + json.data.uid)
+    expect(detail.json.data).toMatchObject({
+      uid: json.data.uid,
+      deviceModel: 'iPhone16,2',
+      deviceName: 'Test iPhone',
+      osVersion: '18.0',
+      lastIp: '192.0.2.1',
+      country: 'CN',
+      region: 'Guangdong',
+      city: 'Shenzhen',
+      asn: 12345,
+      asOrg: 'Example ISP',
+      todayCount: 0,
+      totalCount: 0,
+      bonusCount: 0,
+      expiresAt: null,
+      status: 'active',
+      isOwner: false,
+      note: null,
+      fingerprintCount: 1,
+      flagged: false,
+    })
+    expect(detail.json.data.createdAt).toBe(new Date(NOON).toISOString())
+  })
+
+  test('empty body still registers', async () => {
+    const { status, json } = await call('/api/register', { method: 'POST', body: '' })
+    expect(status).toBe(200)
+    expect(json.data.uid).toBeTruthy()
+  })
+
+  test('per-IP daily registration limit', async () => {
+    for (let i = 0; i < 5; i++) expect((await register()).status).toBe(200)
+    const blocked = await register()
+    expect(blocked.status).toBe(429)
+    expect(blocked.json.error.code).toBe('REGISTER_LIMITED')
+    // A different IP is unaffected, and the limit resets on the next Shanghai day.
+    expect((await register(undefined, context({ clientId: '192.0.2.2' }))).status).toBe(200)
+    now = Date.UTC(2026, 11, 27, 16, 0, 1) // 2026-12-28 00:00:01 Shanghai
+    expect((await register()).status).toBe(200)
+  })
+
+  test('register without a store is 503, parse is unaffected', async () => {
+    const rt = runtime({ uidStore: undefined })
+    const reg = await call('/api/register', { method: 'POST', body: {}, rt })
+    expect(reg.status).toBe(503)
+    expect(reg.json.error.code).toBe('UID_NOT_CONFIGURED')
+    const parsed = await call('/api/parse', { method: 'POST', body: { url: SOURCE }, rt })
+    expect(parsed.status).toBe(200)
+    expect(parsed.json.quota).toBeUndefined()
+  })
+})
+
+describe('quota enforcement', () => {
+  test('10th parse passes, 11th is blocked; failures do not count', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    for (let i = 1; i <= 9; i++) {
+      const { status, json } = await parse({ uid })
+      expect(status).toBe(200)
+      expect(json.data.videoId).toBe('123')
+      expect(json.quota).toEqual({
+        usedToday: i,
+        freeDailyQuota: 10,
+        unlimited: false,
+        expiresAt: null,
+      })
+    }
+    upstreamFails = true
+    expect((await parse({ uid })).status).not.toBe(200)
+    upstreamFails = false
+    const tenth = await parse({ uid })
+    expect(tenth.status).toBe(200)
+    expect(tenth.json.quota.usedToday).toBe(10)
+    const blocked = await parse({ uid })
+    expect(blocked.status).toBe(429)
+    expect(blocked.json.error.code).toBe('QUOTA_EXCEEDED')
+    expect(blocked.json.error.message).toContain('今日免费次数已用完，联系作者开通')
+  })
+
+  test('concurrent parses cannot overshoot the limit', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    for (let i = 0; i < 9; i++) await parse({ uid })
+    const results = await Promise.all(Array.from({ length: 5 }, () => parse({ uid })))
+    expect(results.filter((r) => r.status === 200)).toHaveLength(1)
+    expect(results.filter((r) => r.status === 429)).toHaveLength(4)
+  })
+
+  test('quota resets at Asia/Shanghai midnight', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    for (let i = 0; i < 10; i++) await parse({ uid })
+    expect((await parse({ uid })).status).toBe(429)
+    now = Date.UTC(2026, 11, 27, 15, 59, 59) // 23:59:59 Shanghai, still blocked
+    expect((await parse({ uid })).status).toBe(429)
+    now = Date.UTC(2026, 11, 27, 16, 0, 1) // 00:00:01 Shanghai next day
+    const { status, json } = await parse({ uid })
+    expect(status).toBe(200)
+    expect(json.quota.usedToday).toBe(1)
+  })
+
+  test('paid expiry is unlimited, then limited again after it lapses', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    const extended = await admin(`/api/admin/users/${uid}/extend`, {
+      method: 'POST',
+      body: { days: 1 },
+    })
+    expect(extended.json.data.expiresAt).toBe(new Date(NOON + 24 * 3600 * 1000).toISOString())
+    for (let i = 0; i < 12; i++) {
+      const { status, json } = await parse({ uid })
+      expect(status).toBe(200)
+      expect(json.quota.unlimited).toBe(true)
+      expect(json.quota.expiresAt).toBe(extended.json.data.expiresAt)
+    }
+    now = NOON + 2 * 24 * 3600 * 1000
+    const after = await parse({ uid })
+    expect(after.status).toBe(200)
+    expect(after.json.quota.unlimited).toBe(false)
+    expect(after.json.quota.usedToday).toBe(1)
+  })
+
+  test('owner is unlimited', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    await admin(`/api/admin/users/${uid}/owner`, { method: 'POST', body: { isOwner: true } })
+    for (let i = 0; i < 12; i++) {
+      const { status, json } = await parse({ uid })
+      expect(status).toBe(200)
+      expect(json.quota.unlimited).toBe(true)
+    }
+  })
+
+  test('banned uid is rejected in enforce mode', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    await admin(`/api/admin/users/${uid}/ban`, { method: 'POST', body: { banned: true } })
+    const blocked = await parse({ uid })
+    expect(blocked.status).toBe(403)
+    expect(blocked.json.error.code).toBe('UID_BANNED')
+    await admin(`/api/admin/users/${uid}/ban`, { method: 'POST', body: { banned: false } })
+    expect((await parse({ uid })).status).toBe(200)
+  })
+
+  test('enforce off: record-only, nothing is blocked', async () => {
+    const uid = await registerUid()
+    // Legacy request without uid: unchanged response, no quota field.
+    const legacy = await parse()
+    expect(legacy.status).toBe(200)
+    expect(legacy.json.quota).toBeUndefined()
+    // Forged uid passes.
+    expect((await parse({ uid: 'forged-uid-value' })).status).toBe(200)
+    // Over-quota and banned still pass but keep counting.
+    await admin(`/api/admin/users/${uid}/ban`, { method: 'POST', body: { banned: true } })
+    for (let i = 0; i < 12; i++) expect((await parse({ uid })).status).toBe(200)
+    const detail = await admin('/api/admin/users/' + uid)
+    expect(detail.json.data.todayCount).toBe(12)
+    expect(detail.json.data.totalCount).toBe(12)
+  })
+
+  test('enforce on: missing or forged uid gets the version-disabled error', async () => {
+    await registerUid()
+    await setEnforce(true)
+    const missing = await parse()
+    expect(missing.status).toBe(403)
+    expect(missing.json).toEqual({
+      success: false,
+      error: { code: 'UID_REQUIRED', message: '此版本已停用，请联系作者获取新版' },
+    })
+    const forged = await parse({ uid: 'forged-uid-value' })
+    expect(forged.status).toBe(403)
+    expect(forged.json).toEqual({
+      success: false,
+      error: { code: 'UID_INVALID', message: '此版本已停用，请联系作者获取新版' },
+    })
+  })
+
+  test('form-encoded parse carries uid and device fields', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    const { status, json } = await call('/api/parse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ url: SOURCE, uid, deviceModel: 'iPhone16,2' }).toString(),
+    })
+    expect(status).toBe(200)
+    expect(json.quota.usedToday).toBe(1)
+  })
+
+  test('stream parse carries quota and refunds on failure', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    const streamParse = () =>
+      call('/api/parse', {
+        method: 'POST',
+        headers: { Accept: 'application/x-ndjson' },
+        body: { url: SOURCE, uid },
+      })
+    upstreamFails = true
+    const failed = await streamParse()
+    expect(failed.text).toContain('"type":"error"')
+    upstreamFails = false
+    const ok = await streamParse()
+    const events = ok.text
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    const result = events.find((event) => event.type === 'result')
+    expect(result.data.videoId).toBe('123')
+    expect(result.quota.usedToday).toBe(1)
+  })
+})
+
+describe('admin API', () => {
+  test('auth: missing/wrong key 401, unconfigured 503, x-api-key grants nothing', async () => {
+    expect((await call('/api/admin/overview')).status).toBe(401)
+    const wrong = await call('/api/admin/overview', { headers: { 'x-admin-key': 'nope' } })
+    expect(wrong.status).toBe(401)
+    expect(wrong.json.error.code).toBe('ADMIN_UNAUTHORIZED')
+    const viaApiKey = await call('/api/admin/overview', { headers: { 'x-api-key': ADMIN_KEY } })
+    expect(viaApiKey.status).toBe(401)
+    const unconfigured = await call('/api/admin/overview', {
+      headers: { 'x-admin-key': ADMIN_KEY },
+      rt: runtime({ adminKey: undefined }),
+    })
+    expect(unconfigured.status).toBe(503)
+    expect(unconfigured.json.error.code).toBe('ADMIN_NOT_CONFIGURED')
+  })
+
+  test('overview, list search/filter/pagination, settings round-trip', async () => {
+    const a = await registerUid()
+    const b = await registerUid(context({ clientId: '192.0.2.9' }))
+    await parse({ uid: a })
+    await parse({ uid: a })
+    await admin(`/api/admin/users/${b}/extend`, { method: 'POST', body: { days: 30 } })
+    await admin(`/api/admin/users/${b}/note`, { method: 'POST', body: { note: 'paid via alipay' } })
+    await admin(`/api/admin/users/${b}/ban`, { method: 'POST', body: { banned: true } })
+
+    const overview = await admin('/api/admin/overview')
+    expect(overview.json.data).toEqual({
+      totalUsers: 2,
+      activeToday: 2,
+      parsesToday: 2,
+      paidUsers: 1,
+      enforceQuota: false,
+      freeDailyQuota: 10,
+    })
+
+    const all = await admin('/api/admin/users?page=1&pageSize=1')
+    expect(all.json.data.total).toBe(2)
+    expect(all.json.data.items).toHaveLength(1)
+    expect(all.json.data.page).toBe(1)
+    expect(all.json.data.pageSize).toBe(1)
+
+    const byNote = await admin('/api/admin/users?q=' + encodeURIComponent('alipay'))
+    expect(byNote.json.data.items.map((u) => u.uid)).toEqual([b])
+    const byCity = await admin('/api/admin/users?q=Shenzhen')
+    expect(byCity.json.data.total).toBe(2)
+    const banned = await admin('/api/admin/users?status=banned')
+    expect(banned.json.data.items.map((u) => u.uid)).toEqual([b])
+    expect((await admin('/api/admin/users?status=nope')).status).toBe(400)
+
+    expect((await admin('/api/admin/settings')).json.data).toEqual({ enforceQuota: false })
+    await setEnforce(true)
+    expect((await admin('/api/admin/settings')).json.data).toEqual({ enforceQuota: true })
+    expect(
+      (await admin('/api/admin/settings', { method: 'POST', body: { enforceQuota: 'yes' } }))
+        .status,
+    ).toBe(400)
+  })
+
+  test('extend accumulates from expiry, bonus raises daily limit, reset/note/owner', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    await admin(`/api/admin/users/${uid}/extend`, { method: 'POST', body: { days: 10 } })
+    const again = await admin(`/api/admin/users/${uid}/extend`, {
+      method: 'POST',
+      body: { days: 5 },
+    })
+    expect(again.json.data.expiresAt).toBe(new Date(NOON + 15 * 24 * 3600 * 1000).toISOString())
+    // Expire it again so the free quota applies.
+    await admin(`/api/admin/users/${uid}/extend`, { method: 'POST', body: { days: -20 } })
+
+    for (let i = 0; i < 10; i++) await parse({ uid })
+    expect((await parse({ uid })).status).toBe(429)
+    const bonus = await admin(`/api/admin/users/${uid}/bonus`, {
+      method: 'POST',
+      body: { count: 2 },
+    })
+    expect(bonus.json.data.bonusCount).toBe(2)
+    const extra = await parse({ uid })
+    expect(extra.status).toBe(200)
+    expect(extra.json.quota.freeDailyQuota).toBe(12)
+    expect((await parse({ uid })).status).toBe(200)
+    expect((await parse({ uid })).status).toBe(429)
+
+    const reset = await admin(`/api/admin/users/${uid}/reset-today`, { method: 'POST', body: {} })
+    expect(reset.json.data.todayCount).toBe(0)
+    expect((await parse({ uid })).status).toBe(200)
+
+    const noted = await admin(`/api/admin/users/${uid}/note`, {
+      method: 'POST',
+      body: { note: '  friend  ' },
+    })
+    expect(noted.json.data.note).toBe('friend')
+    const owned = await admin(`/api/admin/users/${uid}/owner`, {
+      method: 'POST',
+      body: { isOwner: true },
+    })
+    expect(owned.json.data.isOwner).toBe(true)
+  })
+
+  test('unknown user and invalid payloads', async () => {
+    expect((await admin('/api/admin/users/nope')).status).toBe(404)
+    expect(
+      (await admin('/api/admin/users/nope/extend', { method: 'POST', body: { days: 1 } })).status,
+    ).toBe(404)
+    const uid = await registerUid()
+    for (const [path, body] of [
+      [`/api/admin/users/${uid}/extend`, { days: 0 }],
+      [`/api/admin/users/${uid}/extend`, { days: '30' }],
+      [`/api/admin/users/${uid}/bonus`, { count: 1.5 }],
+      [`/api/admin/users/${uid}/ban`, { banned: 'yes' }],
+      [`/api/admin/users/${uid}/note`, { note: 42 }],
+      [`/api/admin/users/${uid}/owner`, {}],
+    ]) {
+      expect((await admin(path, { method: 'POST', body })).status, path).toBe(400)
+    }
+    expect((await admin('/api/admin/unknown')).status).toBe(404)
+  })
+})
+
+describe('anomaly flagging', () => {
+  test('more than three device fingerprints flags the uid', async () => {
+    const uid = await registerUid()
+    for (const model of ['iPhone15,2', 'iPhone14,2', 'iPhone13,2']) {
+      await parse({ uid, deviceModel: model, deviceName: 'Other', osVersion: '17.0' })
+    }
+    const detail = await admin('/api/admin/users/' + uid)
+    expect(detail.json.data.fingerprintCount).toBe(4)
+    expect(detail.json.data.flagged).toBe(true)
+  })
+
+  test('rapid city changes flag the uid', async () => {
+    const uid = await registerUid()
+    for (const city of ['Guangzhou', 'Beijing', 'Shanghai']) {
+      await parse(
+        { uid },
+        context({ geo: { country: 'CN', region: 'X', city, asn: 1, asOrg: 'ISP' } }),
+      )
+    }
+    const detail = await admin('/api/admin/users/' + uid)
+    expect(detail.json.data.city).toBe('Shanghai')
+    expect(detail.json.data.flagged).toBe(true)
+  })
+})
+
+describe('worker entry wiring', () => {
+  const allowed = { limit: async () => ({ success: true }) }
+  const env = {
+    PARSE_RATE_LIMITER: allowed,
+    DOWNLOAD_RATE_LIMITER: allowed,
+    API_KEY: 'test-api-key',
+  }
+  const workerCall = (path, { method = 'POST', headers = {}, body = '{}', env: e = env } = {}) =>
+    worker.fetch(
+      new Request('https://api.example' + path, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '192.0.2.1',
+          ...headers,
+        },
+        body: method === 'GET' ? undefined : body,
+      }),
+      e,
+    )
+
+  test('register requires the same x-api-key as parse', async () => {
+    expect((await workerCall('/api/register')).status).toBe(401)
+    expect((await workerCall('/api/register', { headers: { 'x-api-key': 'wrong' } })).status).toBe(
+      401,
+    )
+    // Correct key passes the gate; no DB binding in this env, so 503 from the handler.
+    const ok = await workerCall('/api/register', { headers: { 'x-api-key': 'test-api-key' } })
+    expect(ok.status).toBe(503)
+    expect((await ok.json()).error.code).toBe('UID_NOT_CONFIGURED')
+    expect((await workerCall('/api/parse', { body: JSON.stringify({ url: SOURCE }) })).status).toBe(
+      401,
+    )
+  })
+
+  test('admin routes are not gated by API_KEY and x-api-key cannot open them', async () => {
+    // No ADMIN_KEY configured: 503, not the API-key 401.
+    const unconfigured = await workerCall('/api/admin/overview', {
+      method: 'GET',
+      headers: { 'x-api-key': 'test-api-key', 'x-admin-key': 'anything' },
+    })
+    expect(unconfigured.status).toBe(503)
+    expect((await unconfigured.json()).error.code).toBe('ADMIN_NOT_CONFIGURED')
+    // ADMIN_KEY configured: x-api-key alone still fails admin auth.
+    const withAdmin = { ...env, ADMIN_KEY: 'test-admin-key' }
+    const viaApiKey = await workerCall('/api/admin/overview', {
+      method: 'GET',
+      headers: { 'x-api-key': 'test-api-key' },
+      env: withAdmin,
+    })
+    expect(viaApiKey.status).toBe(401)
+    const viaAdminKey = await workerCall('/api/admin/overview', {
+      method: 'GET',
+      headers: { 'x-admin-key': 'test-admin-key' },
+      env: withAdmin,
+    })
+    expect(viaAdminKey.status).toBe(503) // auth passed, DB binding absent
+    expect((await viaAdminKey.json()).error.code).toBe('UID_NOT_CONFIGURED')
+  })
+})
+
+describe('D1 store (executed against real SQLite)', () => {
+  function sqliteD1() {
+    const db = new DatabaseSync(':memory:')
+    return {
+      prepare(sql) {
+        const statement = db.prepare(sql)
+        let bound = []
+        return {
+          bind(...values) {
+            bound = values
+            return this
+          },
+          async first() {
+            return statement.get(...bound) ?? null
+          },
+          async all() {
+            return { results: statement.all(...bound) }
+          },
+          async run() {
+            const result = statement.run(...bound)
+            return { meta: { changes: Number(result.changes) } }
+          },
+        }
+      },
+    }
+  }
+
+  test('full flow: register, claim to limit, settings, overview, search', async () => {
+    store = createD1UidStore(sqliteD1())
+    const uid = await registerUid()
+    await setEnforce(true)
+    for (let i = 1; i <= 10; i++) {
+      const { status, json } = await parse({ uid })
+      expect(status).toBe(200)
+      expect(json.quota.usedToday).toBe(i)
+    }
+    expect((await parse({ uid })).status).toBe(429)
+    // Refund path against SQL: reset, fail once, succeed once.
+    await admin(`/api/admin/users/${uid}/reset-today`, { method: 'POST', body: {} })
+    upstreamFails = true
+    expect((await parse({ uid })).status).not.toBe(200)
+    upstreamFails = false
+    expect((await parse({ uid })).json.quota.usedToday).toBe(1)
+
+    const overview = await admin('/api/admin/overview')
+    expect(overview.json.data).toMatchObject({
+      totalUsers: 1,
+      activeToday: 1,
+      parsesToday: 1,
+      paidUsers: 0,
+      enforceQuota: true,
+    })
+    const search = await admin('/api/admin/users?q=' + encodeURIComponent(uid.slice(0, 8)))
+    expect(search.json.data.total).toBe(1)
+    // Registration IP limit in SQL.
+    for (let i = 0; i < 4; i++) expect((await register()).status).toBe(200)
+    expect((await register()).status).toBe(429)
+  })
+})

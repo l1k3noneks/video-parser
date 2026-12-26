@@ -1,4 +1,5 @@
 import type { ApiRuntime, ApiVersion } from '@video-parser/backend/runtime'
+import { createD1UidStore, type D1DatabaseLike } from '../../backend/src/uid/d1-store'
 
 interface RateLimiter {
   limit(options: { key: string }): Promise<{ success: boolean }>
@@ -8,6 +9,12 @@ export interface Env {
   CF_VERSION_METADATA?: Omit<ApiVersion, 'runtime'>
   PARSE_RATE_LIMITER: RateLimiter
   DOWNLOAD_RATE_LIMITER: RateLimiter
+  /** D1 binding for the UID quota system; absent until provisioned. */
+  DB?: D1DatabaseLike
+  /** Secret guarding /api/admin/* (x-admin-key). */
+  ADMIN_KEY?: string
+  /** Secret guarding /api/parse and /api/register (x-api-key). */
+  API_KEY?: string
 }
 
 function nonEmpty(value: unknown): string | undefined {
@@ -19,6 +26,9 @@ export function createCloudflareRuntime(env: Env): ApiRuntime {
   const tag = nonEmpty(metadata?.tag)
   const timestamp = nonEmpty(metadata?.timestamp)
   return {
+    // Without the D1 binding the UID system stays off and parsing is unchanged.
+    uidStore: env?.DB ? createD1UidStore(env.DB) : undefined,
+    adminKey: nonEmpty(env?.ADMIN_KEY),
     version: {
       id: nonEmpty(metadata?.id) ?? 'unknown',
       runtime: 'cloudflare-worker',

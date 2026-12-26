@@ -13,7 +13,9 @@ import {
   optionsResponse,
 } from '../utils/response'
 import { enforceRateLimit } from '../utils/rate-limit'
-import { readParseInput } from '../utils/parse-input'
+import { readParseRequest } from '../utils/parse-input'
+import { claimParseQuota, refundParseQuota, type ParseClaim } from '../uid/service'
+import { handleAdmin, handleRegister } from './uid-routes'
 import { errorResponse } from '../utils/error-response'
 import { downloadErrorPage } from '../utils/download-error-page'
 import { acceptsParseStream, parseStreamResponse } from '../services/parse-stream'
@@ -91,6 +93,14 @@ async function routeRequest(
     return handleParse(request, runtime, context, trace)
   }
 
+  if (request.method === 'POST' && url.pathname === '/api/register') {
+    return handleRegister(request, runtime, context)
+  }
+
+  if (url.pathname === '/api/admin' || url.pathname.startsWith('/api/admin/')) {
+    return handleAdmin(request, url, runtime)
+  }
+
   return notFoundResponse()
 }
 
@@ -100,12 +110,39 @@ async function handleParse(
   context: ApiRequestContext,
   trace: Diagnostics,
 ): Promise<Response> {
+  let claim: ParseClaim | null = null
   try {
     await enforceRateLimit(runtime, context.clientId, 'parse')
-    const input = await readParseInput(request)
+    const { input, uid, device } = await readParseRequest(request)
+    // Validate before claiming a quota slot so malformed links never count.
+    validateSupportedUrl(extractUrl(input))
+    if (runtime.uidStore) {
+      try {
+        claim = await claimParseQuota(runtime.uidStore, {
+          uid,
+          device,
+          ip: context.clientId,
+          geo: context.geo,
+          now: runtime.now?.() ?? Date.now(),
+        })
+      } catch (error) {
+        // Quota rejections are deliberate; a store outage must not take the
+        // existing parse service down with it, so unexpected errors fail open.
+        if (error instanceof AppError) throw error
+        console.error(JSON.stringify({ event: 'uid_claim_failed_open' }))
+        claim = null
+      }
+    }
     if (acceptsParseStream(request)) {
-      validateSupportedUrl(extractUrl(input))
-      return parseStreamResponse(input, request.signal, trace)
+      const claimed = claim
+      return parseStreamResponse(input, request.signal, trace, {
+        quota: claimed?.quota,
+        onFailure: claimed
+          ? async () => {
+              await refundParseQuota(runtime.uidStore!, claimed).catch(() => {})
+            }
+          : undefined,
+      })
     }
     const video = await parseVideo(input, request.signal, trace)
     trace.emit('parse_result', mediaCounts(video))
@@ -113,8 +150,13 @@ async function handleParse(
     return jsonResponse({
       success: true,
       data: video,
-    })
+      ...(claim ? { quota: claim.quota } : {}),
+    } as { success: true; data: typeof video })
   } catch (error) {
+    if (claim && runtime.uidStore) {
+      // Only successful parses count: refund the reserved slot on failure.
+      await refundParseQuota(runtime.uidStore, claim).catch(() => {})
+    }
     const response = errorResponse(error, 'parse')
     trace.emit('request_error', { code: errorCode(error), status: response.status })
     return response

@@ -4,9 +4,19 @@ import { errorCode, mediaCounts, type Diagnostics } from '../utils/diagnostics'
 import { toPublicError } from '../utils/error-response'
 import { optionsResponse } from '../utils/response'
 import { parseVideo } from './parse-service'
+import type { QuotaInfo } from '../uid/service'
 
 type ParseEvent =
-  { type: 'preview' | 'result'; data: VideoInfo } | { type: 'error'; error: ApiError }
+  | { type: 'preview'; data: VideoInfo }
+  | { type: 'result'; data: VideoInfo; quota?: QuotaInfo }
+  | { type: 'error'; error: ApiError }
+
+export interface ParseStreamHooks {
+  /** Included in the result event when a uid quota slot was claimed. */
+  quota?: QuotaInfo
+  /** Called once when the parse fails or is cancelled (quota refund). */
+  onFailure?: () => Promise<void>
+}
 
 export function acceptsParseStream(request: Request): boolean {
   return (request.headers.get('Accept') ?? '').split(',').some((value) => {
@@ -25,6 +35,7 @@ export function parseStreamResponse(
   input: string,
   clientSignal: AbortSignal,
   trace: Diagnostics,
+  hooks: ParseStreamHooks = {},
 ): Response {
   const started = Date.now()
   const cancellation = new AbortController()
@@ -33,6 +44,12 @@ export function parseStreamResponse(
   let closed = false
   let output: ReadableStreamDefaultController<Uint8Array>
   let outcome: 'success' | 'error' | 'cancelled' = 'success'
+  let failureNotified = false
+  const notifyFailure = async (): Promise<void> => {
+    if (failureNotified) return
+    failureNotified = true
+    await hooks.onFailure?.().catch(() => {})
+  }
   let errorStatus: number | undefined
   const cleanup = () => clientSignal.removeEventListener('abort', onAbort)
   const onAbort = () => {
@@ -41,6 +58,7 @@ export function parseStreamResponse(
     outcome = 'cancelled'
     cleanup()
     cancellation.abort()
+    void notifyFailure()
     output.error(new AppError('REQUEST_CANCELLED', '解析已取消', 499))
   }
   const send = (event: ParseEvent) => {
@@ -77,12 +95,13 @@ export function parseStreamResponse(
           })
           if (!closed) {
             trace.emit('parse_result', mediaCounts(video))
-            send({ type: 'result', data: video })
+            send({ type: 'result', data: video, ...(hooks.quota ? { quota: hooks.quota } : {}) })
             close()
           }
         } catch (error) {
           if (!closed) {
             outcome = 'error'
+            await notifyFailure()
             const publicError = toPublicError(error, 'parse')
             errorStatus = publicError.status
             trace.emit('request_error', { code: errorCode(error), status: publicError.status })
@@ -106,6 +125,7 @@ export function parseStreamResponse(
       outcome = 'cancelled'
       cleanup()
       cancellation.abort()
+      void notifyFailure()
     },
   })
   const headers = new Headers(optionsResponse().headers)
