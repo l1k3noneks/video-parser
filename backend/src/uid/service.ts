@@ -204,12 +204,12 @@ export async function claimParseQuota(
     const unlimited = isUnlimited(user, input.now)
     if (enforce && user.status === 'banned') {
       await store.touchActivity(user.uid, activity).catch(() => {})
-      throw new AppError('UID_BANNED', '该账号已被封禁，如有疑问请联系作者', 403)
+      throw new AppError('UID_BANNED', '该账号已被封禁，如有疑问请联系作者（QQ442309942）', 403)
     }
     const limit = enforce && !unlimited ? dailyLimit(user) : null
     if (limit !== null && effectiveTodayCount(user, activity.today) >= limit) {
       await store.touchActivity(user.uid, activity).catch(() => {})
-      throw new AppError('QUOTA_EXCEEDED', '今日免费次数已用完，联系作者开通', 429)
+      throw new AppError('QUOTA_EXCEEDED', '今日免费次数已用完，联系作者开通（QQ442309942）', 429)
     }
     const claimed = await store.tryClaimParse(user.uid, limit, activity)
     if (claimed) {
@@ -232,7 +232,7 @@ export async function claimParseQuota(
     }
     user = refreshed
   }
-  throw new AppError('QUOTA_EXCEEDED', '今日免费次数已用完，联系作者开通', 429)
+  throw new AppError('QUOTA_EXCEEDED', '今日免费次数已用完，联系作者开通（QQ442309942）', 429)
 }
 
 export async function refundParseQuota(store: UidStore, claim: ParseClaim): Promise<void> {
