@@ -22,6 +22,10 @@ const MEDIA_HOST_SUFFIXES = [
   'pstatp.com',
   'bytegecko.com',
   'twimg.com',
+  'embeds.now',
+  'uuinstagram.com',
+  'cdninstagram.com',
+  'fbcdn.net',
 ] as const
 
 // 仅限制响应头等待、单次读取停滞与单文件字节上限，不限制持续传输的大文件总时长。
@@ -76,7 +80,9 @@ export async function fetchMedia(
         'User-Agent': MOBILE_USER_AGENT,
         Referer: current.hostname.endsWith('twimg.com')
           ? 'https://x.com/'
-          : 'https://www.douyin.com/',
+          : /(?:embeds\.now|uuinstagram\.com|cdninstagram\.com|fbcdn\.net)$/.test(current.hostname)
+            ? 'https://www.instagram.com/'
+            : 'https://www.douyin.com/',
         Accept: '*/*',
         // Node fetch may decode compressed bodies while keeping the encoded length/range.
         'Accept-Encoding': 'identity',

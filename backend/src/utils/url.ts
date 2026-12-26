@@ -3,6 +3,14 @@ import { AppError } from '../errors/app-error'
 import { currentPageVideoId } from '../parsers/douyin/page'
 import { extractDouyinVideoId } from './douyin-id'
 import { extractXStatusId, X_HOST_SUFFIXES } from '../parsers/x'
+import {
+  canonicalInstagramUrl,
+  extractInstagramPost,
+  INSTAGRAM_HOST_SUFFIXES,
+  isInstagramShare,
+  isInstagramStories,
+  isRecognizedInstagramUrl,
+} from '../parsers/instagram'
 
 export { extractDouyinVideoId } from './douyin-id'
 
@@ -48,17 +56,26 @@ export function extractUrl(input: string): URL {
   }
 }
 
+const SUPPORTED_MESSAGE = '目前支持抖音、X 与 Instagram 公开作品，请粘贴分享链接'
+
 export function validateSupportedUrl(url: URL): void {
   if (extractXStatusId(url)) {
     validateAllowedHostUrl(url, X_HOST_SUFFIXES, {
       disallowedCode: 'UNSUPPORTED_PLATFORM',
-      disallowedMessage: '目前支持抖音与 X 公开作品，请粘贴分享链接',
+      disallowedMessage: SUPPORTED_MESSAGE,
+    })
+    return
+  }
+  if (isRecognizedInstagramUrl(url)) {
+    validateAllowedHostUrl(url, INSTAGRAM_HOST_SUFFIXES, {
+      disallowedCode: 'UNSUPPORTED_PLATFORM',
+      disallowedMessage: SUPPORTED_MESSAGE,
     })
     return
   }
   validateAllowedHostUrl(url, SUPPORTED_HOST_SUFFIXES, {
     disallowedCode: 'UNSUPPORTED_PLATFORM',
-    disallowedMessage: '目前支持抖音与 X 公开作品，请粘贴分享链接',
+    disallowedMessage: SUPPORTED_MESSAGE,
   })
 }
 
@@ -156,6 +173,17 @@ export async function fetchParserGet(
 export async function resolveSupportedUrl(inputUrl: URL, signal?: AbortSignal): Promise<URL> {
   // X 帖子链接自带 ID，无需展开，直接走 X 解析路径。
   if (extractXStatusId(inputUrl)) {
+    validateSupportedUrl(inputUrl)
+    return inputUrl
+  }
+  // Instagram 帖子/Reels 链接自带 code，规范化后直接走 Instagram 解析路径；
+  // Stories 原样返回，由解析器给出明确的不支持错误；share 短链由解析器展开。
+  const instagramPost = extractInstagramPost(inputUrl)
+  if (instagramPost) {
+    validateSupportedUrl(inputUrl)
+    return new URL(canonicalInstagramUrl(instagramPost))
+  }
+  if (isInstagramStories(inputUrl) || isInstagramShare(inputUrl)) {
     validateSupportedUrl(inputUrl)
     return inputUrl
   }

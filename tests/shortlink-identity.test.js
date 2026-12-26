@@ -229,7 +229,7 @@ test('short-link redirects cannot escape to an unrelated host', async () => {
   vi.stubGlobal('fetch', fetch)
   await expect(resolveSupportedUrl(new URL(shortUrl))).rejects.toMatchObject({
     code: 'UNSUPPORTED_PLATFORM',
-    message: '目前支持抖音与 X 公开作品，请粘贴分享链接',
+    message: '目前支持抖音、X 与 Instagram 公开作品，请粘贴分享链接',
   })
   expect(fetch).toHaveBeenCalledOnce()
 })

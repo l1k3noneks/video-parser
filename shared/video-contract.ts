@@ -41,7 +41,9 @@ export function validateVideoInfo(data: unknown): Validation {
     typeof data.title !== 'string' ||
     !isSafeHttpUrl(data.sourceUrl) ||
     typeof data.platform !== 'string' ||
-    !['douyin', 'kuaishou', 'xiaohongshu', 'tiktok', 'x', 'unknown'].includes(data.platform) ||
+    !['douyin', 'kuaishou', 'xiaohongshu', 'tiktok', 'x', 'instagram', 'unknown'].includes(
+      data.platform,
+    ) ||
     (data.mediaType !== 'video' && data.mediaType !== 'image') ||
     (data.mediaType === 'video' && !isSafeHttpUrl(data.videoUrl)) ||
     (data.mediaType === 'image' && !Array.isArray(data.images))

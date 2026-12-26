@@ -5,6 +5,8 @@ const PLATFORM_NAMES: Record<Platform, string> = {
   kuaishou: '快手',
   xiaohongshu: '小红书',
   tiktok: 'TikTok',
+  x: 'X',
+  instagram: 'Instagram',
   unknown: '未知平台',
 }
 
