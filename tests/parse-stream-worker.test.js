@@ -109,7 +109,11 @@ test.each([
   vi.mocked(parseVideo).mockResolvedValue(final)
   const response = await worker.fetch(request(accept), env)
   expect(response.headers.get('Content-Type')).toContain('application/json')
-  expect(await response.json()).toEqual({ success: true, data: final })
+  expect(await response.json()).toEqual({
+    success: true,
+    data: final,
+    error: { code: '', message: '' },
+  })
   expect(parseVideo).toHaveBeenCalledTimes(1)
   expect(parseVideo.mock.calls[0]).toHaveLength(3)
 })
