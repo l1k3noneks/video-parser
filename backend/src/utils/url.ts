@@ -2,6 +2,7 @@ import { readUpstreamText } from './upstream-body'
 import { AppError } from '../errors/app-error'
 import { currentPageVideoId } from '../parsers/douyin/page'
 import { extractDouyinVideoId } from './douyin-id'
+import { extractXStatusId, X_HOST_SUFFIXES } from '../parsers/x'
 
 export { extractDouyinVideoId } from './douyin-id'
 
@@ -48,9 +49,16 @@ export function extractUrl(input: string): URL {
 }
 
 export function validateSupportedUrl(url: URL): void {
+  if (extractXStatusId(url)) {
+    validateAllowedHostUrl(url, X_HOST_SUFFIXES, {
+      disallowedCode: 'UNSUPPORTED_PLATFORM',
+      disallowedMessage: '目前支持抖音与 X 公开作品，请粘贴分享链接',
+    })
+    return
+  }
   validateAllowedHostUrl(url, SUPPORTED_HOST_SUFFIXES, {
     disallowedCode: 'UNSUPPORTED_PLATFORM',
-    disallowedMessage: '目前支持抖音公开作品，请粘贴抖音分享链接',
+    disallowedMessage: '目前支持抖音与 X 公开作品，请粘贴分享链接',
   })
 }
 
@@ -146,6 +154,11 @@ export async function fetchParserGet(
 }
 
 export async function resolveSupportedUrl(inputUrl: URL, signal?: AbortSignal): Promise<URL> {
+  // X 帖子链接自带 ID，无需展开，直接走 X 解析路径。
+  if (extractXStatusId(inputUrl)) {
+    validateSupportedUrl(inputUrl)
+    return inputUrl
+  }
   let current = inputUrl
 
   for (let index = 0; index < 10; index += 1) {
