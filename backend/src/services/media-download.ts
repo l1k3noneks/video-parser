@@ -21,6 +21,7 @@ const MEDIA_HOST_SUFFIXES = [
   'ibytedtos.com',
   'pstatp.com',
   'bytegecko.com',
+  'twimg.com',
 ] as const
 
 // 仅限制响应头等待、单次读取停滞与单文件字节上限，不限制持续传输的大文件总时长。
@@ -73,7 +74,9 @@ export async function fetchMedia(
       validateMediaUrl(current)
       const headers: Record<string, string> = {
         'User-Agent': MOBILE_USER_AGENT,
-        Referer: 'https://www.douyin.com/',
+        Referer: current.hostname.endsWith('twimg.com')
+          ? 'https://x.com/'
+          : 'https://www.douyin.com/',
         Accept: '*/*',
         // Node fetch may decode compressed bodies while keeping the encoded length/range.
         'Accept-Encoding': 'identity',
