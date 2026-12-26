@@ -6,6 +6,7 @@ import {
   adminListUsers,
   adminOverview,
   adminResetToday,
+  adminSetFreeWindow,
   adminSetBanned,
   adminSetNote,
   adminSetOwner,
@@ -112,16 +113,28 @@ export async function handleAdmin(
     if (method === 'GET' && path === '/api/admin/settings') {
       return jsonResponse({
         success: true,
-        data: { enforceQuota: await store.getEnforceQuota() },
+        data: {
+          enforceQuota: await store.getEnforceQuota(),
+          freeWindow: (await adminOverview(store, now)).freeWindow,
+        },
       })
     }
     if (method === 'POST' && path === '/api/admin/settings') {
       const body = await readJsonObject(request)
-      if (typeof body.enforceQuota !== 'boolean') {
-        throw new AppError('INVALID_INPUT', 'enforceQuota 必须是布尔值', 400)
+      if ('enforceQuota' in body) {
+        if (typeof body.enforceQuota !== 'boolean') {
+          throw new AppError('INVALID_INPUT', 'enforceQuota 必须是布尔值', 400)
+        }
+        await store.setEnforceQuota(body.enforceQuota)
       }
-      await store.setEnforceQuota(body.enforceQuota)
-      return jsonResponse({ success: true, data: { enforceQuota: body.enforceQuota } })
+      if ('freeWindow' in body) {
+        await adminSetFreeWindow(store, body.freeWindow)
+      }
+      const overview = await adminOverview(store, now)
+      return jsonResponse({
+        success: true,
+        data: { enforceQuota: overview.enforceQuota, freeWindow: overview.freeWindow },
+      })
     }
     if (method === 'GET' && path === '/api/admin/users') {
       const data = await adminListUsers(

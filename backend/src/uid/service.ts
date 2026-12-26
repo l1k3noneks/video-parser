@@ -187,6 +187,9 @@ export async function claimParseQuota(
   input: ClaimInput,
 ): Promise<ParseClaim | null> {
   const enforce = await store.getEnforceQuota()
+  const freeWindow = await store.getFreeWindow()
+  const inFreeWindow =
+    freeWindow !== null && input.now >= freeWindow.startAt && input.now < freeWindow.endAt
   if (!input.uid) {
     if (enforce) throw new AppError('UID_REQUIRED', VERSION_DISABLED_MESSAGE, 403)
     return null
@@ -201,7 +204,7 @@ export async function claimParseQuota(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const activity = await buildActivity(user, input)
-    const unlimited = isUnlimited(user, input.now)
+    const unlimited = inFreeWindow || isUnlimited(user, input.now)
     if (enforce && user.status === 'banned') {
       await store.touchActivity(user.uid, activity).catch(() => {})
       throw new AppError('UID_BANNED', '该账号已被封禁，如有疑问请联系作者（QQ442309942）', 403)
@@ -264,10 +267,38 @@ async function patchedUser(
 
 export async function adminOverview(store: UidStore, now: number) {
   const counts = await store.overview(shanghaiDate(now), now)
+  const freeWindow = await store.getFreeWindow()
   return {
     ...counts,
     enforceQuota: await store.getEnforceQuota(),
     freeDailyQuota: FREE_DAILY_QUOTA,
+    freeWindow: freeWindow
+      ? {
+          startAt: new Date(freeWindow.startAt).toISOString(),
+          endAt: new Date(freeWindow.endAt).toISOString(),
+          active: now >= freeWindow.startAt && now < freeWindow.endAt,
+        }
+      : null,
+  }
+}
+
+/** Validate and persist the holiday free window (null clears it). */
+export async function adminSetFreeWindow(store: UidStore, value: unknown) {
+  if (value === null) {
+    await store.setFreeWindow(null)
+    return null
+  }
+  if (typeof value !== 'object') throw invalidInput('freeWindow 必须是对象或 null')
+  const { startAt, endAt } = value as Record<string, unknown>
+  const start = typeof startAt === 'string' ? Date.parse(startAt) : Number(startAt)
+  const end = typeof endAt === 'string' ? Date.parse(endAt) : Number(endAt)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    throw invalidInput('freeWindow 需要有效的 startAt / endAt，且结束时间晚于开始时间')
+  }
+  await store.setFreeWindow({ startAt: start, endAt: end })
+  return {
+    startAt: new Date(start).toISOString(),
+    endAt: new Date(end).toISOString(),
   }
 }
 

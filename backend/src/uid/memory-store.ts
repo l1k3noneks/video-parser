@@ -1,6 +1,7 @@
 import type {
   ActivityUpdate,
   UidListQuery,
+  FreeWindow,
   UidOverviewCounts,
   UidStore,
   UidUserPatch,
@@ -15,6 +16,7 @@ import type {
 export function createMemoryUidStore(): UidStore {
   const users = new Map<string, UidUserRecord>()
   let enforceQuota = false
+  let freeWindow: FreeWindow | null = null
 
   const clone = (user: UidUserRecord): UidUserRecord => ({
     ...user,
@@ -45,6 +47,12 @@ export function createMemoryUidStore(): UidStore {
     },
     async setEnforceQuota(value) {
       enforceQuota = value
+    },
+    async getFreeWindow() {
+      return freeWindow ? { ...freeWindow } : null
+    },
+    async setFreeWindow(window) {
+      freeWindow = window ? { ...window } : null
     },
     async createUser(record, ipDailyLimit) {
       if (users.has(record.uid)) return false

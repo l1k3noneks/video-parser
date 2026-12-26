@@ -284,6 +284,38 @@ function buildD1UidStore(db: D1DatabaseLike): UidStore {
         .bind(value ? '1' : '0')
         .run()
     },
+    async getFreeWindow() {
+      await ensureSchema()
+      const rows = await db
+        .prepare("SELECT key, value FROM settings WHERE key IN ('free_start_at', 'free_end_at')")
+        .all<Row>()
+      const values = new Map((rows.results ?? []).map((row) => [String(row.key), row.value]))
+      const startAt = Number(values.get('free_start_at'))
+      const endAt = Number(values.get('free_end_at'))
+      if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt <= startAt) return null
+      return { startAt, endAt }
+    },
+    async setFreeWindow(window) {
+      await ensureSchema()
+      if (!window) {
+        await db
+          .prepare("DELETE FROM settings WHERE key IN ('free_start_at', 'free_end_at')")
+          .run()
+        return
+      }
+      for (const [key, value] of [
+        ['free_start_at', String(window.startAt)],
+        ['free_end_at', String(window.endAt)],
+      ] as const) {
+        await db
+          .prepare(
+            `INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          )
+          .bind(key, value)
+          .run()
+      }
+    },
     async createUser(record, ipDailyLimit) {
       await ensureSchema()
       const placeholders = USER_COLUMNS.map((_, index) => `?${index + 1}`).join(', ')

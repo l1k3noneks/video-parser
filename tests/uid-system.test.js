@@ -358,6 +358,7 @@ describe('admin API', () => {
       paidUsers: 1,
       enforceQuota: false,
       freeDailyQuota: 10,
+      freeWindow: null,
     })
 
     const all = await admin('/api/admin/users?page=1&pageSize=1')
@@ -374,9 +375,9 @@ describe('admin API', () => {
     expect(banned.json.data.items.map((u) => u.uid)).toEqual([b])
     expect((await admin('/api/admin/users?status=nope')).status).toBe(400)
 
-    expect((await admin('/api/admin/settings')).json.data).toEqual({ enforceQuota: false })
+    expect((await admin('/api/admin/settings')).json.data).toEqual({ enforceQuota: false, freeWindow: null })
     await setEnforce(true)
-    expect((await admin('/api/admin/settings')).json.data).toEqual({ enforceQuota: true })
+    expect((await admin('/api/admin/settings')).json.data).toEqual({ enforceQuota: true, freeWindow: null })
     expect(
       (await admin('/api/admin/settings', { method: 'POST', body: { enforceQuota: 'yes' } }))
         .status,
@@ -587,5 +588,47 @@ describe('D1 store (executed against real SQLite)', () => {
     // Registration IP limit in SQL.
     for (let i = 0; i < 4; i++) expect((await register()).status).toBe(200)
     expect((await register()).status).toBe(429)
+  })
+})
+
+describe('holiday free window', () => {
+  test('unlimited inside the window, quota resumes after, ban still applies', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    for (let i = 0; i < 10; i++) expect((await parse({ uid })).status).toBe(200)
+    expect((await parse({ uid })).status).toBe(429)
+
+    const set = await admin('/api/admin/settings', {
+      method: 'POST',
+      body: {
+        freeWindow: {
+          startAt: new Date(now - 60_000).toISOString(),
+          endAt: new Date(now + 60_000).toISOString(),
+        },
+      },
+    })
+    expect(set.status).toBe(200)
+    expect(set.json.data.freeWindow.active).toBe(true)
+    const during = await parse({ uid })
+    expect(during.status).toBe(200)
+    expect(during.json.quota.unlimited).toBe(true)
+
+    await admin(`/api/admin/users/${uid}/ban`, { method: 'POST', body: { banned: true } })
+    expect((await parse({ uid })).status).toBe(403)
+    await admin(`/api/admin/users/${uid}/ban`, { method: 'POST', body: { banned: false } })
+
+    now += 120_000
+    expect((await parse({ uid })).status).toBe(429)
+
+    const cleared = await admin('/api/admin/settings', {
+      method: 'POST',
+      body: { freeWindow: null },
+    })
+    expect(cleared.json.data.freeWindow).toBeNull()
+    const invalid = await admin('/api/admin/settings', {
+      method: 'POST',
+      body: { freeWindow: { startAt: 'x', endAt: 'y' } },
+    })
+    expect(invalid.status).toBe(400)
   })
 })

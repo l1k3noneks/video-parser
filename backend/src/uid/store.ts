@@ -100,9 +100,17 @@ export interface UidOverviewCounts {
   paidUsers: number
 }
 
+/** Holiday free window: everyone parses unlimited between startAt and endAt. */
+export interface FreeWindow {
+  startAt: number
+  endAt: number
+}
+
 export interface UidStore {
   getEnforceQuota(): Promise<boolean>
   setEnforceQuota(value: boolean): Promise<void>
+  getFreeWindow(): Promise<FreeWindow | null>
+  setFreeWindow(window: FreeWindow | null): Promise<void>
   /**
    * Insert a new user only while registrations from the same IP on the same
    * Shanghai date are below `ipDailyLimit`. Returns false when the limit is
