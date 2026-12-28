@@ -11,6 +11,23 @@
 export const FREE_DAILY_QUOTA = 10
 export const REGISTER_DAILY_LIMIT_PER_IP = 5
 
+/** Platforms with separate daily free quotas. */
+export type ParsePlatform = 'douyin' | 'x' | 'instagram'
+
+export const PARSE_PLATFORMS: readonly ParsePlatform[] = ['douyin', 'x', 'instagram']
+
+export const PLATFORM_FREE_DAILY_QUOTA: Record<ParsePlatform, number> = {
+  douyin: 10,
+  x: 3,
+  instagram: 3,
+}
+
+export const PLATFORM_LABELS: Record<ParsePlatform, string> = {
+  douyin: '抖音',
+  x: 'X',
+  instagram: 'Instagram',
+}
+
 /** Geo data supplied by the adapter (Cloudflare request.cf); never client-sent. */
 export interface GeoInfo {
   country?: string
@@ -51,7 +68,11 @@ export interface UidUserRecord {
   lastActiveAt: number
   lastActiveDate: string
   todayDate: string
+  /** Today's total successful parses across all platforms. */
   todayCount: number
+  todayDouyinCount: number
+  todayXCount: number
+  todayInstagramCount: number
   totalCount: number
   bonusCount: number
   expiresAt: number | null
@@ -67,6 +88,7 @@ export interface UidUserRecord {
 export interface ActivityUpdate {
   now: number
   today: string
+  platform: ParsePlatform
   ip: string
   geo?: GeoInfo
   device: DeviceInfo
@@ -81,6 +103,9 @@ export interface UidUserPatch {
   bonusCount?: number
   todayDate?: string
   todayCount?: number
+  todayDouyinCount?: number
+  todayXCount?: number
+  todayInstagramCount?: number
   status?: UidStatus
   note?: string | null
   isOwner?: boolean
@@ -129,13 +154,14 @@ export interface UidStore {
    */
   tryClaimParse(
     uid: string,
+    platform: ParsePlatform,
     limit: number | null,
     activity: ActivityUpdate,
   ): Promise<UidUserRecord | null>
   /** Record a rejected attempt (banned / over quota) without counting it. */
   touchActivity(uid: string, activity: ActivityUpdate): Promise<void>
   /** Undo one claim after a failed parse. */
-  refundParse(uid: string, claimDate: string): Promise<void>
+  refundParse(uid: string, claimDate: string, platform: ParsePlatform): Promise<void>
   patchUser(uid: string, patch: UidUserPatch): Promise<UidUserRecord | null>
   overview(today: string, now: number): Promise<UidOverviewCounts>
   listUsers(query: UidListQuery): Promise<{ items: UidUserRecord[]; total: number }>
@@ -229,18 +255,50 @@ export function computeFlagged(
   return recentCities.size >= 4
 }
 
+const PLATFORM_COUNT_FIELD: Record<
+  ParsePlatform,
+  'todayDouyinCount' | 'todayXCount' | 'todayInstagramCount'
+> = {
+  douyin: 'todayDouyinCount',
+  x: 'todayXCount',
+  instagram: 'todayInstagramCount',
+}
+
 /** Today's count, treating a stale today_date (previous Shanghai day) as 0. */
 export function effectiveTodayCount(user: UidUserRecord, today: string): number {
   return user.todayDate === today ? user.todayCount : 0
+}
+
+/** Today's successful parses on one platform (0 when today_date is stale). */
+export function effectivePlatformCount(
+  user: UidUserRecord,
+  platform: ParsePlatform,
+  today: string,
+): number {
+  return user.todayDate === today ? user[PLATFORM_COUNT_FIELD[platform]] : 0
+}
+
+export function effectivePlatformCounts(
+  user: UidUserRecord,
+  today: string,
+): Record<ParsePlatform, number> {
+  return {
+    douyin: effectivePlatformCount(user, 'douyin', today),
+    x: effectivePlatformCount(user, 'x', today),
+    instagram: effectivePlatformCount(user, 'instagram', today),
+  }
 }
 
 export function isUnlimited(user: UidUserRecord, now: number): boolean {
   return user.isOwner || (user.expiresAt !== null && user.expiresAt > now)
 }
 
-/** Effective daily allowance: base quota plus the admin-granted bonus. */
-export function dailyLimit(user: UidUserRecord): number {
-  return FREE_DAILY_QUOTA + Math.max(0, user.bonusCount)
+/**
+ * Effective daily allowance on one platform: that platform's base quota
+ * plus the admin-granted bonus (bonus applies to every platform).
+ */
+export function dailyLimit(user: UidUserRecord, platform: ParsePlatform = 'douyin'): number {
+  return PLATFORM_FREE_DAILY_QUOTA[platform] + Math.max(0, user.bonusCount)
 }
 
 /** Length-independent comparison for shared secrets (admin / API keys). */

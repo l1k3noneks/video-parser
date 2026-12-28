@@ -70,13 +70,26 @@ export function createMemoryUidStore(): UidStore {
       const user = users.get(uid)
       return user ? clone(user) : null
     },
-    async tryClaimParse(uid, limit, activity) {
+    async tryClaimParse(uid, platform, limit, activity) {
       const user = users.get(uid)
       if (!user) return null
-      const todayCount = user.todayDate === activity.today ? user.todayCount : 0
-      if (limit !== null && todayCount >= limit) return null
+      const sameDay = user.todayDate === activity.today
+      const field =
+        platform === 'x'
+          ? 'todayXCount'
+          : platform === 'instagram'
+            ? 'todayInstagramCount'
+            : 'todayDouyinCount'
+      const platformCount = sameDay ? user[field] : 0
+      if (limit !== null && platformCount >= limit) return null
+      if (!sameDay) {
+        user.todayDouyinCount = 0
+        user.todayXCount = 0
+        user.todayInstagramCount = 0
+      }
       user.todayDate = activity.today
-      user.todayCount = todayCount + 1
+      user.todayCount = (sameDay ? user.todayCount : 0) + 1
+      user[field] = platformCount + 1
       user.totalCount += 1
       applyActivity(user, activity)
       return clone(user)
@@ -85,12 +98,19 @@ export function createMemoryUidStore(): UidStore {
       const user = users.get(uid)
       if (user) applyActivity(user, activity)
     },
-    async refundParse(uid, claimDate) {
+    async refundParse(uid, claimDate, platform) {
       const user = users.get(uid)
       if (!user) return
       user.totalCount = Math.max(0, user.totalCount - 1)
       if (user.todayDate === claimDate) {
         user.todayCount = Math.max(0, user.todayCount - 1)
+        const field =
+          platform === 'x'
+            ? 'todayXCount'
+            : platform === 'instagram'
+              ? 'todayInstagramCount'
+              : 'todayDouyinCount'
+        user[field] = Math.max(0, user[field] - 1)
       }
     },
     async patchUser(uid, patch: UidUserPatch) {

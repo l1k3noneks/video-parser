@@ -1,10 +1,15 @@
 import { AppError } from '../errors/app-error'
 import {
   FREE_DAILY_QUOTA,
+  PARSE_PLATFORMS,
+  PLATFORM_FREE_DAILY_QUOTA,
+  PLATFORM_LABELS,
   REGISTER_DAILY_LIMIT_PER_IP,
   computeFlagged,
   dailyLimit,
   deviceFingerprint,
+  effectivePlatformCount,
+  effectivePlatformCounts,
   effectiveTodayCount,
   generateUid,
   isUnlimited,
@@ -14,6 +19,7 @@ import {
   type ActivityUpdate,
   type DeviceInfo,
   type GeoInfo,
+  type ParsePlatform,
   type UidStatus,
   type UidStore,
   type UidUserRecord,
@@ -26,15 +32,23 @@ import {
 export const VERSION_DISABLED_MESSAGE = '此版本已停用，请联系作者获取新版'
 
 export interface QuotaInfo {
+  /** Today's total across platforms (legacy field). */
   usedToday: number
+  /** This platform's daily allowance (legacy field name). */
   freeDailyQuota: number
   unlimited: boolean
   expiresAt: string | null
+  platform: ParsePlatform
+  platformUsedToday: number
+  platformFreeDailyQuota: number
+  platformCounts: Record<ParsePlatform, number>
+  platformQuotas: Record<ParsePlatform, number>
 }
 
 export interface ParseClaim {
   uid: string
   claimDate: string
+  platform: ParsePlatform
   quota: QuotaInfo
 }
 
@@ -52,6 +66,7 @@ export interface PublicUidUser {
   createdAt: string
   lastActiveAt: string
   todayCount: number
+  todayPlatformCounts: Record<ParsePlatform, number>
   totalCount: number
   bonusCount: number
   expiresAt: string | null
@@ -77,6 +92,7 @@ export function toPublicUser(user: UidUserRecord, now: number): PublicUidUser {
     createdAt: new Date(user.createdAt).toISOString(),
     lastActiveAt: new Date(user.lastActiveAt).toISOString(),
     todayCount: effectiveTodayCount(user, shanghaiDate(now)),
+    todayPlatformCounts: effectivePlatformCounts(user, shanghaiDate(now)),
     totalCount: user.totalCount,
     bonusCount: user.bonusCount,
     expiresAt: user.expiresAt === null ? null : new Date(user.expiresAt).toISOString(),
@@ -90,7 +106,7 @@ export function toPublicUser(user: UidUserRecord, now: number): PublicUidUser {
 
 async function buildActivity(
   user: UidUserRecord,
-  input: { now: number; ip: string; geo?: GeoInfo; device: DeviceInfo },
+  input: { now: number; ip: string; geo?: GeoInfo; device: DeviceInfo; platform: ParsePlatform },
 ): Promise<ActivityUpdate> {
   const fingerprint = await deviceFingerprint(input.device)
   const fingerprints = mergeFingerprint(user.fingerprints, fingerprint)
@@ -98,6 +114,7 @@ async function buildActivity(
   return {
     now: input.now,
     today: shanghaiDate(input.now),
+    platform: input.platform,
     ip: input.ip,
     geo: input.geo,
     device: input.device,
@@ -142,6 +159,9 @@ export async function registerUidUser(
       lastActiveDate: today,
       todayDate: today,
       todayCount: 0,
+      todayDouyinCount: 0,
+      todayXCount: 0,
+      todayInstagramCount: 0,
       totalCount: 0,
       bonusCount: 0,
       expiresAt: null,
@@ -164,10 +184,34 @@ export async function registerUidUser(
 
 export interface ClaimInput {
   uid?: string
+  platform: ParsePlatform
   device: DeviceInfo
   ip: string
   geo?: GeoInfo
   now: number
+}
+
+/**
+ * QUOTA_EXCEEDED message naming the exhausted platform and, based on the
+ * user's actual remaining counts, which other platforms still have free
+ * parses today. The shortcut displays this verbatim.
+ */
+export function quotaExceededMessage(
+  user: UidUserRecord,
+  platform: ParsePlatform,
+  today: string,
+): string {
+  const label = PLATFORM_LABELS[platform]
+  const remaining = PARSE_PLATFORMS.filter(
+    (other) =>
+      other !== platform && effectivePlatformCount(user, other, today) < dailyLimit(user, other),
+  )
+  const head = `${label}今日免费次数已用完`
+  if (remaining.length === 0) {
+    return `${head}，抖音、X、Instagram 三个平台今日免费次数都已用完，联系作者开通（QQ442309942）`
+  }
+  const names = remaining.map((other) => PLATFORM_LABELS[other]).join('、')
+  return `${head}，${names}还有免费次数，联系作者开通（QQ442309942）`
 }
 
 /**
@@ -178,9 +222,10 @@ export interface ClaimInput {
  * Counting semantics: the slot is reserved before parsing and refunded by
  * the caller when parsing fails, so only successful parses count while
  * concurrent requests still cannot overshoot the daily limit.
- * Bonus semantics: bonus_count permanently raises the daily allowance
- * (effective limit = FREE_DAILY_QUOTA + bonus_count, every day); it is not
- * a consumable pool. Admins can revoke it with a negative bonus.
+ * Bonus semantics: bonus_count permanently raises every platform's daily
+ * allowance (effective limit = platform quota + bonus_count, every day);
+ * it is not a consumable pool. Admins can revoke it with a negative bonus.
+ * Quotas are per platform: douyin 10/day, X 3/day, Instagram 3/day.
  */
 export async function claimParseQuota(
   store: UidStore,
@@ -209,21 +254,38 @@ export async function claimParseQuota(
       await store.touchActivity(user.uid, activity).catch(() => {})
       throw new AppError('UID_BANNED', '该账号已被封禁，如有疑问请联系作者（QQ442309942）', 403)
     }
-    const limit = enforce && !unlimited ? dailyLimit(user) : null
-    if (limit !== null && effectiveTodayCount(user, activity.today) >= limit) {
+    const limit = enforce && !unlimited ? dailyLimit(user, input.platform) : null
+    if (
+      limit !== null &&
+      effectivePlatformCount(user, input.platform, activity.today) >= limit
+    ) {
       await store.touchActivity(user.uid, activity).catch(() => {})
-      throw new AppError('QUOTA_EXCEEDED', '今日免费次数已用完，联系作者开通（QQ442309942）', 429)
+      throw new AppError(
+        'QUOTA_EXCEEDED',
+        quotaExceededMessage(user, input.platform, activity.today),
+        429,
+      )
     }
-    const claimed = await store.tryClaimParse(user.uid, limit, activity)
+    const claimed = await store.tryClaimParse(user.uid, input.platform, limit, activity)
     if (claimed) {
       return {
         uid: claimed.uid,
         claimDate: activity.today,
+        platform: input.platform,
         quota: {
           usedToday: effectiveTodayCount(claimed, activity.today),
-          freeDailyQuota: dailyLimit(claimed),
+          freeDailyQuota: dailyLimit(claimed, input.platform),
           unlimited,
           expiresAt: claimed.expiresAt === null ? null : new Date(claimed.expiresAt).toISOString(),
+          platform: input.platform,
+          platformUsedToday: effectivePlatformCount(claimed, input.platform, activity.today),
+          platformFreeDailyQuota: dailyLimit(claimed, input.platform),
+          platformCounts: effectivePlatformCounts(claimed, activity.today),
+          platformQuotas: {
+            douyin: dailyLimit(claimed, 'douyin'),
+            x: dailyLimit(claimed, 'x'),
+            instagram: dailyLimit(claimed, 'instagram'),
+          },
         },
       }
     }
@@ -235,11 +297,15 @@ export async function claimParseQuota(
     }
     user = refreshed
   }
-  throw new AppError('QUOTA_EXCEEDED', '今日免费次数已用完，联系作者开通（QQ442309942）', 429)
+  throw new AppError(
+    'QUOTA_EXCEEDED',
+    quotaExceededMessage(user, input.platform, shanghaiDate(input.now)),
+    429,
+  )
 }
 
 export async function refundParseQuota(store: UidStore, claim: ParseClaim): Promise<void> {
-  await store.refundParse(claim.uid, claim.claimDate)
+  await store.refundParse(claim.uid, claim.claimDate, claim.platform)
 }
 
 /* ------------------------------- admin ops ------------------------------- */
@@ -272,6 +338,7 @@ export async function adminOverview(store: UidStore, now: number) {
     ...counts,
     enforceQuota: await store.getEnforceQuota(),
     freeDailyQuota: FREE_DAILY_QUOTA,
+    platformFreeDailyQuota: { ...PLATFORM_FREE_DAILY_QUOTA },
     freeWindow: freeWindow
       ? {
           startAt: new Date(freeWindow.startAt).toISOString(),
@@ -361,7 +428,18 @@ export async function adminResetToday(
   now: number,
 ): Promise<PublicUidUser> {
   await requireUser(store, uid)
-  return patchedUser(store, uid, { todayDate: shanghaiDate(now), todayCount: 0 }, now)
+  return patchedUser(
+    store,
+    uid,
+    {
+      todayDate: shanghaiDate(now),
+      todayCount: 0,
+      todayDouyinCount: 0,
+      todayXCount: 0,
+      todayInstagramCount: 0,
+    },
+    now,
+  )
 }
 
 export async function adminSetBanned(

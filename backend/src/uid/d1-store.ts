@@ -1,6 +1,7 @@
 import type {
   ActivityUpdate,
   CityVisit,
+  ParsePlatform,
   UidListQuery,
   UidOverviewCounts,
   UidStatus,
@@ -42,6 +43,9 @@ const SCHEMA_STATEMENTS = [
     last_active_date TEXT NOT NULL,
     today_date TEXT NOT NULL,
     today_count INTEGER NOT NULL DEFAULT 0,
+    today_douyin_count INTEGER NOT NULL DEFAULT 0,
+    today_x_count INTEGER NOT NULL DEFAULT 0,
+    today_instagram_count INTEGER NOT NULL DEFAULT 0,
     total_count INTEGER NOT NULL DEFAULT 0,
     bonus_count INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER,
@@ -61,6 +65,19 @@ const SCHEMA_STATEMENTS = [
   'CREATE INDEX IF NOT EXISTS idx_users_today_date ON users (today_date)',
 ]
 
+/** Added after launch: applied to pre-existing databases at runtime. */
+const MIGRATION_STATEMENTS = [
+  'ALTER TABLE users ADD COLUMN today_douyin_count INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE users ADD COLUMN today_x_count INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE users ADD COLUMN today_instagram_count INTEGER NOT NULL DEFAULT 0',
+]
+
+const PLATFORM_COUNT_COLUMN: Record<ParsePlatform, string> = {
+  douyin: 'today_douyin_count',
+  x: 'today_x_count',
+  instagram: 'today_instagram_count',
+}
+
 const USER_COLUMNS = [
   'uid',
   'device_model',
@@ -79,6 +96,9 @@ const USER_COLUMNS = [
   'last_active_date',
   'today_date',
   'today_count',
+  'today_douyin_count',
+  'today_x_count',
+  'today_instagram_count',
   'total_count',
   'bonus_count',
   'expires_at',
@@ -144,6 +164,9 @@ function rowToUser(row: Row): UidUserRecord {
     lastActiveDate: textOrNull(row.last_active_date) ?? '',
     todayDate: textOrNull(row.today_date) ?? '',
     todayCount: numberOr(row.today_count, 0),
+    todayDouyinCount: numberOr(row.today_douyin_count, 0),
+    todayXCount: numberOr(row.today_x_count, 0),
+    todayInstagramCount: numberOr(row.today_instagram_count, 0),
     totalCount: numberOr(row.total_count, 0),
     bonusCount: numberOr(row.bonus_count, 0),
     expiresAt: typeof row.expires_at === 'number' ? row.expires_at : null,
@@ -175,6 +198,9 @@ function userValues(user: UidUserRecord): unknown[] {
     user.lastActiveDate,
     user.todayDate,
     user.todayCount,
+    user.todayDouyinCount,
+    user.todayXCount,
+    user.todayInstagramCount,
     user.totalCount,
     user.bonusCount,
     user.expiresAt,
@@ -228,6 +254,9 @@ const PATCH_COLUMNS: Record<keyof UidUserPatch, string> = {
   bonusCount: 'bonus_count',
   todayDate: 'today_date',
   todayCount: 'today_count',
+  todayDouyinCount: 'today_douyin_count',
+  todayXCount: 'today_x_count',
+  todayInstagramCount: 'today_instagram_count',
   status: 'status',
   note: 'note',
   isOwner: 'is_owner',
@@ -258,6 +287,15 @@ function buildD1UidStore(db: D1DatabaseLike): UidStore {
     schemaReady ??= (async () => {
       for (const statement of SCHEMA_STATEMENTS) {
         await db.prepare(statement).run()
+      }
+      for (const statement of MIGRATION_STATEMENTS) {
+        try {
+          await db.prepare(statement).run()
+        } catch (error) {
+          // Column already exists on databases created after the change
+          // (or migrated by an earlier isolate); anything else is real.
+          if (!(error instanceof Error) || !/duplicate column/i.test(error.message)) throw error
+        }
       }
     })().catch((error: unknown) => {
       schemaReady = undefined
@@ -342,17 +380,23 @@ function buildD1UidStore(db: D1DatabaseLike): UidStore {
       const row = await db.prepare('SELECT * FROM users WHERE uid = ?1').bind(uid).first<Row>()
       return row ? rowToUser(row) : null
     },
-    async tryClaimParse(uid, limit, activity) {
+    async tryClaimParse(uid, platform, limit, activity) {
       await ensureSchema()
+      const column = PLATFORM_COUNT_COLUMN[platform]
+      const otherColumns = Object.values(PLATFORM_COUNT_COLUMN).filter((c) => c !== column)
       const row = await db
         .prepare(
           `UPDATE users SET
              today_count = CASE WHEN today_date = ?1 THEN today_count + 1 ELSE 1 END,
+             ${column} = CASE WHEN today_date = ?1 THEN ${column} + 1 ELSE 1 END,
+             ${otherColumns
+               .map((c) => `${c} = CASE WHEN today_date = ?1 THEN ${c} ELSE 0 END`)
+               .join(',\n             ')},
              today_date = ?1,
              total_count = total_count + 1,
              ${ACTIVITY_SET}
            WHERE uid = ?15
-             AND (?16 IS NULL OR (CASE WHEN today_date = ?1 THEN today_count ELSE 0 END) < ?16)
+             AND (?16 IS NULL OR (CASE WHEN today_date = ?1 THEN ${column} ELSE 0 END) < ?16)
            RETURNING *`,
         )
         .bind(...activityValues(activity), uid, limit)
@@ -366,13 +410,15 @@ function buildD1UidStore(db: D1DatabaseLike): UidStore {
         .bind(...activityValues(activity), uid)
         .run()
     },
-    async refundParse(uid, claimDate) {
+    async refundParse(uid, claimDate, platform) {
       await ensureSchema()
+      const column = PLATFORM_COUNT_COLUMN[platform]
       await db
         .prepare(
           `UPDATE users SET
              total_count = MAX(total_count - 1, 0),
-             today_count = CASE WHEN today_date = ?2 THEN MAX(today_count - 1, 0) ELSE today_count END
+             today_count = CASE WHEN today_date = ?2 THEN MAX(today_count - 1, 0) ELSE today_count END,
+             ${column} = CASE WHEN today_date = ?2 THEN MAX(${column} - 1, 0) ELSE ${column} END
            WHERE uid = ?1`,
         )
         .bind(uid, claimDate)

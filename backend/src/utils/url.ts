@@ -58,6 +58,18 @@ export function extractUrl(input: string): URL {
 
 const SUPPORTED_MESSAGE = '目前支持抖音、X 与 Instagram 公开作品，请粘贴分享链接'
 
+/**
+ * Which platform a supported link belongs to, by host (short-link hosts
+ * included: v.douyin.com via douyin.com, instagr.am, twitter.com).
+ * Call after validateSupportedUrl; unknown hosts fall back to douyin,
+ * the only remaining supported platform.
+ */
+export function detectParsePlatform(url: URL): 'douyin' | 'x' | 'instagram' {
+  if (isHostInSuffixes(url.hostname, X_HOST_SUFFIXES)) return 'x'
+  if (isHostInSuffixes(url.hostname, INSTAGRAM_HOST_SUFFIXES)) return 'instagram'
+  return 'douyin'
+}
+
 export function validateSupportedUrl(url: URL): void {
   if (extractXStatusId(url)) {
     validateAllowedHostUrl(url, X_HOST_SUFFIXES, {

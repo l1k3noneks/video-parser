@@ -19,7 +19,7 @@ import { handleAdmin, handleRegister } from './uid-routes'
 import { errorResponse } from '../utils/error-response'
 import { downloadErrorPage } from '../utils/download-error-page'
 import { acceptsParseStream, parseStreamResponse } from '../services/parse-stream'
-import { extractUrl, validateSupportedUrl } from '../utils/url'
+import { detectParsePlatform, extractUrl, validateSupportedUrl } from '../utils/url'
 import type { ApiRequestContext, ApiRuntime } from './runtime'
 
 export { createDiagnostics, withDiagnostics } from '../utils/diagnostics'
@@ -115,11 +115,14 @@ async function handleParse(
     await enforceRateLimit(runtime, context.clientId, 'parse')
     const { input, uid, device } = await readParseRequest(request)
     // Validate before claiming a quota slot so malformed links never count.
-    validateSupportedUrl(extractUrl(input))
+    const sourceUrl = extractUrl(input)
+    validateSupportedUrl(sourceUrl)
+    const platform = detectParsePlatform(sourceUrl)
     if (runtime.uidStore) {
       try {
         claim = await claimParseQuota(runtime.uidStore, {
           uid,
+          platform,
           device,
           ip: context.clientId,
           geo: context.geo,

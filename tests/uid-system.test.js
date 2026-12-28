@@ -177,6 +177,11 @@ describe('quota enforcement', () => {
         freeDailyQuota: 10,
         unlimited: false,
         expiresAt: null,
+        platform: 'douyin',
+        platformUsedToday: i,
+        platformFreeDailyQuota: 10,
+        platformCounts: { douyin: i, x: 0, instagram: 0 },
+        platformQuotas: { douyin: 10, x: 3, instagram: 3 },
       })
     }
     upstreamFails = true
@@ -188,7 +193,9 @@ describe('quota enforcement', () => {
     const blocked = await parse({ uid })
     expect(blocked.status).toBe(429)
     expect(blocked.json.error.code).toBe('QUOTA_EXCEEDED')
-    expect(blocked.json.error.message).toContain('今日免费次数已用完，联系作者开通')
+    expect(blocked.json.error.message).toContain('抖音今日免费次数已用完')
+    expect(blocked.json.error.message).toContain('X、Instagram还有免费次数')
+    expect(blocked.json.error.message).toContain('联系作者开通（QQ442309942）')
   })
 
   test('concurrent parses cannot overshoot the limit', async () => {
@@ -358,6 +365,7 @@ describe('admin API', () => {
       paidUsers: 1,
       enforceQuota: false,
       freeDailyQuota: 10,
+      platformFreeDailyQuota: { douyin: 10, x: 3, instagram: 3 },
       freeWindow: null,
     })
 
@@ -630,5 +638,173 @@ describe('holiday free window', () => {
       body: { freeWindow: { startAt: 'x', endAt: 'y' } },
     })
     expect(invalid.status).toBe(400)
+  })
+})
+
+describe('per-platform quotas', () => {
+  const X_SOURCE = 'https://x.com/someone/status/123456789'
+  const IG_SOURCE = 'https://www.instagram.com/reel/ABC123xyz/'
+  const parseUrl = (url, uid) => call('/api/parse', { method: 'POST', body: { url, uid } })
+
+  beforeEach(() => {
+    global.fetch = async (input) => {
+      const url = String(input)
+      if (upstreamFails) return Response.json({}, { status: 200 })
+      if (url.includes('api.fxtwitter.com')) {
+        return Response.json({
+          tweet: {
+            text: 'hello',
+            author: { name: 'A', screen_name: 'someone' },
+            media: { photos: [{ type: 'photo', url: 'https://pbs.twimg.com/x.jpg' }] },
+          },
+        })
+      }
+      if (url.includes('embeds.now')) {
+        return new Response(
+          '<html><body>https://embeds.now/media/ig/ABC123xyz/1.jpg</body></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        )
+      }
+      if (url.includes('uuinstagram.com')) return new Response('', { status: 200 })
+      return Response.json({
+        aweme_detail: {
+          aweme_id: '123',
+          desc: 'test',
+          video: {
+            play_addr: { url_list: ['https://v.douyinvod.com/video.mp4'] },
+            cover: { url_list: ['https://p.douyinpic.com/cover.jpg'] },
+          },
+        },
+      })
+    }
+  })
+
+  test('X caps at 3/day, message names remaining platforms, douyin/IG unaffected', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    for (let i = 1; i <= 3; i++) {
+      const { status, json } = await parseUrl(X_SOURCE, uid)
+      expect(status).toBe(200)
+      expect(json.quota.platform).toBe('x')
+      expect(json.quota.platformUsedToday).toBe(i)
+      expect(json.quota.freeDailyQuota).toBe(3)
+    }
+    const blocked = await parseUrl(X_SOURCE, uid)
+    expect(blocked.status).toBe(429)
+    expect(blocked.json.error.code).toBe('QUOTA_EXCEEDED')
+    expect(blocked.json.error.message).toContain('X今日免费次数已用完')
+    expect(blocked.json.error.message).toContain('抖音、Instagram还有免费次数')
+    expect(blocked.json.error.message).toContain('联系作者开通（QQ442309942）')
+
+    const douyin = await parse({ uid })
+    expect(douyin.status).toBe(200)
+    expect(douyin.json.quota.platformCounts).toEqual({ douyin: 1, x: 3, instagram: 0 })
+
+    const ig = await parseUrl(IG_SOURCE, uid)
+    expect(ig.status).toBe(200)
+    expect(ig.json.quota.platform).toBe('instagram')
+    expect(ig.json.quota.platformUsedToday).toBe(1)
+    expect(ig.json.quota.usedToday).toBe(5)
+
+    const detail = await admin('/api/admin/users/' + uid)
+    expect(detail.json.data.todayCount).toBe(5)
+    expect(detail.json.data.todayPlatformCounts).toEqual({ douyin: 1, x: 3, instagram: 1 })
+
+    // reset-today clears the per-platform counts too.
+    await admin(`/api/admin/users/${uid}/reset-today`, { method: 'POST', body: {} })
+    const afterReset = await parseUrl(X_SOURCE, uid)
+    expect(afterReset.status).toBe(200)
+    expect(afterReset.json.quota.platformUsedToday).toBe(1)
+  })
+
+  test('Instagram caps at 3/day independently; bonus raises every platform', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    for (let i = 0; i < 3; i++) expect((await parseUrl(IG_SOURCE, uid)).status).toBe(200)
+    const blocked = await parseUrl(IG_SOURCE, uid)
+    expect(blocked.status).toBe(429)
+    expect(blocked.json.error.message).toContain('Instagram今日免费次数已用完')
+    expect(blocked.json.error.message).toContain('抖音、X还有免费次数')
+
+    await admin(`/api/admin/users/${uid}/bonus`, { method: 'POST', body: { count: 1 } })
+    const extra = await parseUrl(IG_SOURCE, uid)
+    expect(extra.status).toBe(200)
+    expect(extra.json.quota.platformFreeDailyQuota).toBe(4)
+    expect(extra.json.quota.platformQuotas).toEqual({ douyin: 11, x: 4, instagram: 4 })
+    expect((await parseUrl(IG_SOURCE, uid)).status).toBe(429)
+  })
+
+  test('failed parses refund the platform slot; all-exhausted message', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    upstreamFails = true
+    expect((await parseUrl(X_SOURCE, uid)).status).not.toBe(200)
+    upstreamFails = false
+    const first = await parseUrl(X_SOURCE, uid)
+    expect(first.status).toBe(200)
+    expect(first.json.quota.platformUsedToday).toBe(1)
+
+    for (let i = 0; i < 2; i++) await parseUrl(X_SOURCE, uid)
+    for (let i = 0; i < 3; i++) await parseUrl(IG_SOURCE, uid)
+    for (let i = 0; i < 10; i++) await parse({ uid })
+    const blockedX = await parseUrl(X_SOURCE, uid)
+    expect(blockedX.status).toBe(429)
+    expect(blockedX.json.error.message).toContain('X今日免费次数已用完')
+    expect(blockedX.json.error.message).toContain('三个平台今日免费次数都已用完')
+    expect(blockedX.json.error.message).toContain('QQ442309942')
+    const blockedDouyin = await parse({ uid })
+    expect(blockedDouyin.status).toBe(429)
+    expect(blockedDouyin.json.error.message).toContain('抖音今日免费次数已用完')
+    expect(blockedDouyin.json.error.message).toContain('三个平台今日免费次数都已用完')
+  })
+
+  test('D1 runtime migration adds platform columns to a pre-existing database', async () => {
+    const db = new DatabaseSync(':memory:')
+    // Old schema, as deployed before per-platform quotas.
+    db.exec(`CREATE TABLE users (
+      uid TEXT PRIMARY KEY, device_model TEXT, device_name TEXT, os_version TEXT,
+      first_ip TEXT, last_ip TEXT, country TEXT, region TEXT, city TEXT,
+      asn INTEGER, as_org TEXT, created_at INTEGER NOT NULL, created_date TEXT NOT NULL,
+      last_active_at INTEGER NOT NULL, last_active_date TEXT NOT NULL,
+      today_date TEXT NOT NULL, today_count INTEGER NOT NULL DEFAULT 0,
+      total_count INTEGER NOT NULL DEFAULT 0, bonus_count INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER, status TEXT NOT NULL DEFAULT 'active',
+      is_owner INTEGER NOT NULL DEFAULT 0, note TEXT,
+      fingerprints TEXT NOT NULL DEFAULT '[]', city_history TEXT NOT NULL DEFAULT '[]',
+      flagged INTEGER NOT NULL DEFAULT 0
+    )`)
+    const wrap = () => ({
+      prepare(sql) {
+        const statement = db.prepare(sql)
+        let bound = []
+        return {
+          bind(...values) {
+            bound = values
+            return this
+          },
+          async first() {
+            return statement.get(...bound) ?? null
+          },
+          async all() {
+            return { results: statement.all(...bound) }
+          },
+          async run() {
+            const result = statement.run(...bound)
+            return { meta: { changes: Number(result.changes) } }
+          },
+        }
+      },
+    })
+    store = createD1UidStore(wrap())
+    const uid = await registerUid()
+    await setEnforce(true)
+    for (let i = 0; i < 3; i++) expect((await parseUrl(X_SOURCE, uid)).status).toBe(200)
+    expect((await parseUrl(X_SOURCE, uid)).status).toBe(429)
+    expect((await parse({ uid })).status).toBe(200)
+    const detail = await admin('/api/admin/users/' + uid)
+    expect(detail.json.data.todayPlatformCounts).toEqual({ douyin: 1, x: 3, instagram: 0 })
+    // A fresh store over the migrated database re-runs the migration harmlessly.
+    store = createD1UidStore(wrap())
+    expect((await admin('/api/admin/overview')).status).toBe(200)
   })
 })
