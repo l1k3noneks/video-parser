@@ -808,3 +808,205 @@ describe('per-platform quotas', () => {
     expect((await admin('/api/admin/overview')).status).toBe(200)
   })
 })
+
+describe('redeem codes', () => {
+  const createCodes = (body) => admin('/api/admin/codes', { method: 'POST', body })
+  const redeem = (body, ctx) => call('/api/redeem', { method: 'POST', body, ctx })
+  const DAY = 24 * 60 * 60 * 1000
+
+  test('registration issues an 8-char short id, shown in admin detail and list', async () => {
+    const { json } = await register()
+    expect(json.data.shortId).toMatch(/^[A-HJ-NP-Z2-9]{8}$/)
+    const detail = await admin('/api/admin/users/' + json.data.uid)
+    expect(detail.json.data.shortId).toBe(json.data.shortId)
+    const list = await admin('/api/admin/users?q=' + json.data.shortId)
+    expect(list.json.data.total).toBe(1)
+    expect(list.json.data.items[0].shortId).toBe(json.data.shortId)
+  })
+
+  test('admin generates codes, lists with stats, requires admin key', async () => {
+    const denied = await call('/api/admin/codes', {
+      method: 'POST',
+      body: { count: 2, days: 30 },
+    })
+    expect(denied.status).toBe(401)
+    const deniedList = await call('/api/admin/codes')
+    expect(deniedList.status).toBe(401)
+
+    const created = await createCodes({ count: 3, days: 30, note: '闲鱼月卡' })
+    expect(created.status).toBe(200)
+    expect(created.json.data.count).toBe(3)
+    for (const code of created.json.data.codes) {
+      expect(code).toMatch(/^DXI-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/)
+    }
+    expect(new Set(created.json.data.codes).size).toBe(3)
+
+    const list = await admin('/api/admin/codes?status=unused&limit=2&offset=0')
+    expect(list.json.data.total).toBe(3)
+    expect(list.json.data.items).toHaveLength(2)
+    expect(list.json.data.stats).toEqual({ total: 3, unused: 3, used: 0, disabled: 0 })
+    expect(list.json.data.items[0]).toMatchObject({ days: 30, status: 'unused', note: '闲鱼月卡' })
+
+    expect((await createCodes({ count: 0, days: 30 })).status).toBe(400)
+    expect((await createCodes({ count: 501, days: 30 })).status).toBe(400)
+    expect((await createCodes({ count: 1, days: 0 })).status).toBe(400)
+  })
+
+  test('redeem by short id extends expiry; stacking on unexpired membership', async () => {
+    const { json } = await register()
+    const { uid, shortId } = json.data
+    const { json: created } = await createCodes({ count: 2, days: 30 })
+    const [codeA, codeB] = created.data.codes
+
+    // Lowercase + spaces are accepted for the short id and code.
+    const first = await redeem({ id: ' ' + shortId.toLowerCase() + ' ', code: codeA.toLowerCase() })
+    expect(first.status).toBe(200)
+    expect(first.json.data.days).toBe(30)
+    expect(first.json.data.expiresAt).toBe(new Date(NOON + 30 * DAY).toISOString())
+
+    // Second code stacks from the current expiry, not from now.
+    const second = await redeem({ id: uid, code: codeB })
+    expect(second.status).toBe(200)
+    expect(second.json.data.expiresAt).toBe(new Date(NOON + 60 * DAY).toISOString())
+
+    const detail = await admin('/api/admin/users/' + uid)
+    expect(detail.json.data.expiresAt).toBe(new Date(NOON + 60 * DAY).toISOString())
+    const list = await admin('/api/admin/codes?status=used')
+    expect(list.json.data.stats).toEqual({ total: 2, unused: 0, used: 2, disabled: 0 })
+    expect(list.json.data.items[0].usedByUid).toBe(uid)
+  })
+
+  test('repeat / disabled / unknown code and unknown id fail with Chinese messages', async () => {
+    const { json } = await register()
+    const { shortId } = json.data
+    const { json: created } = await createCodes({ count: 2, days: 90 })
+    const [codeA, codeB] = created.data.codes
+    expect((await redeem({ id: shortId, code: codeA })).status).toBe(200)
+
+    const repeat = await redeem({ id: shortId, code: codeA })
+    expect(repeat.status).toBe(409)
+    expect(repeat.json.error.message).toContain('已被使用')
+
+    const disabled = await admin('/api/admin/codes/disable', {
+      method: 'POST',
+      body: { code: codeB },
+    })
+    expect(disabled.json.data.status).toBe('disabled')
+    const useDisabled = await redeem({ id: shortId, code: codeB })
+    expect(useDisabled.status).toBe(409)
+    expect(useDisabled.json.error.message).toContain('已停用')
+
+    const unknownCode = await redeem({ id: shortId, code: 'DXI-AAAA-AAAA-AAAA' })
+    expect(unknownCode.status).toBe(404)
+    expect(unknownCode.json.error.message).toContain('兑换码不存在')
+
+    const unknownId = await redeem({ id: 'ZZZZZZZZ', code: codeA })
+    expect(unknownId.status).toBe(404)
+    expect(unknownId.json.error.message).toContain('编号不存在')
+
+    // Disabling a used code is rejected; unknown code 404s.
+    expect(
+      (await admin('/api/admin/codes/disable', { method: 'POST', body: { code: codeA } })).status,
+    ).toBe(400)
+    expect(
+      (await admin('/api/admin/codes/disable', { method: 'POST', body: { code: 'DXI-AAAA-AAAA-AAAA' } }))
+        .status,
+    ).toBe(404)
+  })
+
+  test('banned user cannot redeem and the code stays unused', async () => {
+    const { json } = await register()
+    const { uid, shortId } = json.data
+    const { json: created } = await createCodes({ count: 1, days: 30 })
+    await admin(`/api/admin/users/${uid}/ban`, { method: 'POST', body: { banned: true } })
+    const result = await redeem({ id: shortId, code: created.data.codes[0] })
+    expect(result.status).toBe(403)
+    expect(result.json.error.message).toContain('封禁')
+    const list = await admin('/api/admin/codes')
+    expect(list.json.data.stats.unused).toBe(1)
+  })
+
+  test('quota and ban popups carry the short id', async () => {
+    const { json } = await register()
+    const { uid, shortId } = json.data
+    await setEnforce(true)
+    for (let i = 0; i < 10; i++) expect((await parse({ uid })).status).toBe(200)
+    const blocked = await parse({ uid })
+    expect(blocked.status).toBe(429)
+    expect(blocked.json.error.message).toContain(`你的编号：${shortId}`)
+
+    await admin(`/api/admin/users/${uid}/ban`, { method: 'POST', body: { banned: true } })
+    const banned = await parse({ uid })
+    expect(banned.status).toBe(403)
+    expect(banned.json.error.message).toContain(`你的编号：${shortId}`)
+  })
+
+  test('redeem via parse endpoint: popup message, no quota consumed', async () => {
+    const { json } = await register()
+    const { uid } = json.data
+    await setEnforce(true)
+    const { json: created } = await createCodes({ count: 1, days: 30 })
+    const code = created.data.codes[0]
+
+    // Buyer copies the code (lowercase ok) and runs the shortcut.
+    const result = await call('/api/parse', {
+      method: 'POST',
+      body: { url: ' ' + code.toLowerCase() + ' ', uid },
+    })
+    expect(result.status).toBe(200)
+    expect(result.json.success).toBe(false)
+    expect(result.json.error.code).toBe('REDEEM_OK')
+    expect(result.json.error.message).toContain('兑换成功！已延长30天')
+    expect(result.json.error.message).toContain('会员到期：2027-01-26')
+
+    // No parse quota was consumed, and membership makes parses unlimited.
+    const detail = await admin('/api/admin/users/' + uid)
+    expect(detail.json.data.todayCount).toBe(0)
+    expect(detail.json.data.expiresAt).toBe(new Date(NOON + 30 * DAY).toISOString())
+    const parsed = await parse({ uid })
+    expect(parsed.status).toBe(200)
+    expect(parsed.json.quota.unlimited).toBe(true)
+
+    // Repeat redeem shows the failure in the same popup channel.
+    const repeat = await call('/api/parse', { method: 'POST', body: { url: code, uid } })
+    expect(repeat.json.success).toBe(false)
+    expect(repeat.json.error.message).toContain('已被使用')
+
+    // Old shortcut without uid is told to upgrade.
+    const noUid = await call('/api/parse', { method: 'POST', body: { url: code } })
+    expect(noUid.json.error.message).toContain('新版快捷指令')
+  })
+
+  test('normal links still parse (redeem detection does not swallow URLs)', async () => {
+    const uid = await registerUid()
+    await setEnforce(true)
+    const parsed = await parse({ uid })
+    expect(parsed.status).toBe(200)
+    expect(parsed.json.success).toBe(true)
+    const shareText = await call('/api/parse', {
+      method: 'POST',
+      body: { url: `看看这个视频 ${SOURCE} 复制打开抖音`, uid },
+    })
+    expect(shareText.status).toBe(200)
+    expect(shareText.json.success).toBe(true)
+  })
+
+  test('redeem page serves HTML', async () => {
+    const page = await call('/redeem')
+    expect(page.status).toBe(200)
+    expect(page.text).toContain('DXI解析 会员兑换')
+    expect(page.text).toContain('QQ442309942')
+    expect(page.headers.get('content-type')).toContain('text/html')
+  })
+
+  test('legacy user without short id gets one backfilled on claim and admin read', async () => {
+    // Simulate a pre-short-id record directly in the memory store.
+    const uid = await registerUid()
+    const record = await store.getUser(uid)
+    record.shortId = null
+    // Write it back through patchUser (null clears it).
+    await store.patchUser(uid, { shortId: null })
+    const detail = await admin('/api/admin/users/' + uid)
+    expect(detail.json.data.shortId).toMatch(/^[A-HJ-NP-Z2-9]{8}$/)
+  })
+})

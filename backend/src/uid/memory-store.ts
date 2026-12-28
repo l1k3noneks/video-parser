@@ -4,6 +4,7 @@ import type {
   FreeWindow,
   UidOverviewCounts,
   UidStore,
+  RedeemCodeRecord,
   UidUserPatch,
   UidUserRecord,
 } from './store'
@@ -15,6 +16,7 @@ import type {
  */
 export function createMemoryUidStore(): UidStore {
   const users = new Map<string, UidUserRecord>()
+  const redeemCodes = new Map<string, RedeemCodeRecord>()
   let enforceQuota = false
   let freeWindow: FreeWindow | null = null
 
@@ -56,6 +58,12 @@ export function createMemoryUidStore(): UidStore {
     },
     async createUser(record, ipDailyLimit) {
       if (users.has(record.uid)) return false
+      if (
+        record.shortId &&
+        [...users.values()].some((user) => user.shortId === record.shortId)
+      ) {
+        return false
+      }
       let sameIpToday = 0
       for (const user of users.values()) {
         if (user.firstIp === record.firstIp && user.createdDate === record.createdDate) {
@@ -69,6 +77,57 @@ export function createMemoryUidStore(): UidStore {
     async getUser(uid) {
       const user = users.get(uid)
       return user ? clone(user) : null
+    },
+    async getUserByShortId(shortId) {
+      for (const user of users.values()) {
+        if (user.shortId === shortId) return clone(user)
+      }
+      return null
+    },
+    async insertRedeemCode(record) {
+      if (redeemCodes.has(record.code)) return false
+      redeemCodes.set(record.code, { ...record })
+      return true
+    },
+    async getRedeemCode(code) {
+      const record = redeemCodes.get(code)
+      return record ? { ...record } : null
+    },
+    async listRedeemCodes(query) {
+      const all = [...redeemCodes.values()].sort((a, b) => b.createdAt - a.createdAt)
+      const stats = {
+        total: all.length,
+        unused: all.filter((c) => c.status === 'unused').length,
+        used: all.filter((c) => c.status === 'used').length,
+        disabled: all.filter((c) => c.status === 'disabled').length,
+      }
+      const matched = query.status ? all.filter((c) => c.status === query.status) : all
+      return {
+        items: matched.slice(query.offset, query.offset + query.limit).map((c) => ({ ...c })),
+        total: matched.length,
+        stats,
+      }
+    },
+    async disableRedeemCode(code) {
+      const record = redeemCodes.get(code)
+      if (!record || record.status !== 'unused') return null
+      record.status = 'disabled'
+      return { ...record }
+    },
+    async claimRedeemCode(code, uid, now) {
+      const record = redeemCodes.get(code)
+      if (!record || record.status !== 'unused') return null
+      record.status = 'used'
+      record.usedAt = now
+      record.usedByUid = uid
+      return { ...record }
+    },
+    async extendUserExpiry(uid, days, now) {
+      const user = users.get(uid)
+      if (!user) return null
+      const base = Math.max(now, user.expiresAt ?? now)
+      user.expiresAt = base + days * 24 * 60 * 60 * 1000
+      return clone(user)
     },
     async tryClaimParse(uid, platform, limit, activity) {
       const user = users.get(uid)
@@ -116,6 +175,12 @@ export function createMemoryUidStore(): UidStore {
     async patchUser(uid, patch: UidUserPatch) {
       const user = users.get(uid)
       if (!user) return null
+      if (
+        patch.shortId &&
+        [...users.values()].some((other) => other.uid !== uid && other.shortId === patch.shortId)
+      ) {
+        throw new Error('UNIQUE constraint failed: users.short_id')
+      }
       Object.assign(user, patch)
       return clone(user)
     },
@@ -137,7 +202,7 @@ export function createMemoryUidStore(): UidStore {
         .filter(
           (user) =>
             !needle ||
-            [user.uid, user.deviceName, user.note, user.city].some((field) =>
+            [user.uid, user.shortId, user.deviceName, user.note, user.city].some((field) =>
               field?.toLowerCase().includes(needle),
             ),
         )

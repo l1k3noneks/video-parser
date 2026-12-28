@@ -53,6 +53,8 @@ export type UidStatus = 'active' | 'banned'
 
 export interface UidUserRecord {
   uid: string
+  /** 8-char human-typable id shown in quota/ban popups for redeeming codes. */
+  shortId: string | null
   deviceModel: string | null
   deviceName: string | null
   osVersion: string | null
@@ -99,6 +101,7 @@ export interface ActivityUpdate {
 
 /** Columns an admin operation may patch; everything else is activity-owned. */
 export interface UidUserPatch {
+  shortId?: string | null
   expiresAt?: number | null
   bonusCount?: number
   todayDate?: string
@@ -131,6 +134,31 @@ export interface FreeWindow {
   endAt: number
 }
 
+export type RedeemCodeStatus = 'unused' | 'used' | 'disabled'
+
+export interface RedeemCodeRecord {
+  code: string
+  days: number
+  status: RedeemCodeStatus
+  createdAt: number
+  usedAt: number | null
+  usedByUid: string | null
+  note: string | null
+}
+
+export interface RedeemCodeListQuery {
+  status?: RedeemCodeStatus
+  limit: number
+  offset: number
+}
+
+export interface RedeemCodeStats {
+  total: number
+  unused: number
+  used: number
+  disabled: number
+}
+
 export interface UidStore {
   getEnforceQuota(): Promise<boolean>
   setEnforceQuota(value: boolean): Promise<void>
@@ -143,6 +171,23 @@ export interface UidStore {
    */
   createUser(record: UidUserRecord, ipDailyLimit: number): Promise<boolean>
   getUser(uid: string): Promise<UidUserRecord | null>
+  /** Look up by the 8-char short id (stored uppercase). */
+  getUserByShortId(shortId: string): Promise<UidUserRecord | null>
+  /** Insert one redeem code; false when the code already exists. */
+  insertRedeemCode(record: RedeemCodeRecord): Promise<boolean>
+  getRedeemCode(code: string): Promise<RedeemCodeRecord | null>
+  listRedeemCodes(
+    query: RedeemCodeListQuery,
+  ): Promise<{ items: RedeemCodeRecord[]; total: number; stats: RedeemCodeStats }>
+  /** Disable an unused code; returns the updated record, or null if not unused. */
+  disableRedeemCode(code: string): Promise<RedeemCodeRecord | null>
+  /**
+   * Atomically mark an unused code used by `uid`. Returns the claimed
+   * record, or null when it was no longer unused (lost a race).
+   */
+  claimRedeemCode(code: string, uid: string, now: number): Promise<RedeemCodeRecord | null>
+  /** Atomically extend expiry by `days` from max(now, current expiry). */
+  extendUserExpiry(uid: string, days: number, now: number): Promise<UidUserRecord | null>
   /**
    * Atomically reserve one parse slot: increments today/total counters and
    * merges activity metadata in a single conditional update. When `limit`
@@ -182,6 +227,29 @@ export function shanghaiDate(now: number): string {
 }
 
 /** 32 random bytes as base64url (43 chars): unguessable and non-enumerable. */
+/**
+ * Alphabet for short ids and redeem codes: uppercase + digits minus the
+ * easily confused 0/O/1/I, so buyers can type them off a popup reliably.
+ */
+export const ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+function randomFromAlphabet(length: number): string {
+  const bytes = new Uint8Array(length)
+  crypto.getRandomValues(bytes)
+  // 256 % 32 === 0, so the modulo is unbiased for this 32-char alphabet.
+  return [...bytes].map((byte) => ID_ALPHABET[byte % ID_ALPHABET.length]).join('')
+}
+
+/** 8-char short id, e.g. "K7QX2M9P". Uniqueness is enforced by the store. */
+export function generateShortId(): string {
+  return randomFromAlphabet(8)
+}
+
+/** Redeem code, e.g. "DXI-K7QX-2M9P-AB3D" (~60 bits of entropy). */
+export function generateRedeemCode(): string {
+  return `DXI-${randomFromAlphabet(4)}-${randomFromAlphabet(4)}-${randomFromAlphabet(4)}`
+}
+
 export function generateUid(): string {
   const bytes = new Uint8Array(32)
   crypto.getRandomValues(bytes)

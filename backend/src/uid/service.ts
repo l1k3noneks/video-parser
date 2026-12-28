@@ -11,6 +11,8 @@ import {
   effectivePlatformCount,
   effectivePlatformCounts,
   effectiveTodayCount,
+  generateRedeemCode,
+  generateShortId,
   generateUid,
   isUnlimited,
   mergeCityHistory,
@@ -20,6 +22,8 @@ import {
   type DeviceInfo,
   type GeoInfo,
   type ParsePlatform,
+  type RedeemCodeRecord,
+  type RedeemCodeStatus,
   type UidStatus,
   type UidStore,
   type UidUserRecord,
@@ -54,6 +58,7 @@ export interface ParseClaim {
 
 export interface PublicUidUser {
   uid: string
+  shortId: string | null
   deviceModel: string | null
   deviceName: string | null
   osVersion: string | null
@@ -80,6 +85,7 @@ export interface PublicUidUser {
 export function toPublicUser(user: UidUserRecord, now: number): PublicUidUser {
   return {
     uid: user.uid,
+    shortId: user.shortId,
     deviceModel: user.deviceModel,
     deviceName: user.deviceName,
     osVersion: user.osVersion,
@@ -102,6 +108,30 @@ export function toPublicUser(user: UidUserRecord, now: number): PublicUidUser {
     fingerprintCount: user.fingerprints.length,
     flagged: computeFlagged(user.fingerprints, user.cityHistory, now),
   }
+}
+
+/**
+ * Backfill the short id for users registered before it existed. Retries on
+ * the (rare) unique collision; best-effort callers swallow store failures so
+ * a backfill hiccup never blocks parsing.
+ */
+export async function ensureShortId(
+  store: UidStore,
+  user: UidUserRecord,
+): Promise<UidUserRecord> {
+  if (user.shortId) return user
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const shortId = generateShortId()
+    try {
+      const patched = await store.patchUser(user.uid, { shortId })
+      if (patched) return patched
+      return user
+    } catch (error) {
+      if (error instanceof Error && /unique|constraint/i.test(error.message)) continue
+      throw error
+    }
+  }
+  return user
 }
 
 async function buildActivity(
@@ -134,15 +164,16 @@ export interface RegisterInput {
 export async function registerUidUser(
   store: UidStore,
   input: RegisterInput,
-): Promise<{ uid: string; freeDailyQuota: number }> {
+): Promise<{ uid: string; shortId: string; freeDailyQuota: number }> {
   const today = shanghaiDate(input.now)
   const fingerprint = await deviceFingerprint(input.device)
   const fingerprints = fingerprint ? [fingerprint] : []
   const cityHistory = mergeCityHistory([], input.geo?.city, input.now)
   // A uid collision is astronomically unlikely; retry a few times anyway.
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     const record: UidUserRecord = {
       uid: generateUid(),
+      shortId: generateShortId(),
       deviceModel: input.device.deviceModel ?? null,
       deviceName: input.device.deviceName ?? null,
       osVersion: input.device.osVersion ?? null,
@@ -173,9 +204,12 @@ export async function registerUidUser(
       flagged: false,
     }
     if (await store.createUser(record, REGISTER_DAILY_LIMIT_PER_IP)) {
-      return { uid: record.uid, freeDailyQuota: FREE_DAILY_QUOTA }
+      return { uid: record.uid, shortId: record.shortId!, freeDailyQuota: FREE_DAILY_QUOTA }
     }
-    if (!(await store.getUser(record.uid))) {
+    // Distinguish an id collision (retry) from the per-IP daily limit.
+    const collision =
+      (await store.getUser(record.uid)) || (await store.getUserByShortId(record.shortId!))
+    if (!collision) {
       throw new AppError('REGISTER_LIMITED', '注册过于频繁，请明天再试', 429)
     }
   }
@@ -207,11 +241,12 @@ export function quotaExceededMessage(
       other !== platform && effectivePlatformCount(user, other, today) < dailyLimit(user, other),
   )
   const head = `${label}今日免费次数已用完`
+  const suffix = user.shortId ? `。你的编号：${user.shortId}` : ''
   if (remaining.length === 0) {
-    return `${head}，抖音、X、Instagram 三个平台今日免费次数都已用完，联系作者开通（QQ442309942）`
+    return `${head}，抖音、X、Instagram 三个平台今日免费次数都已用完，联系作者开通（QQ442309942）${suffix}`
   }
   const names = remaining.map((other) => PLATFORM_LABELS[other]).join('、')
-  return `${head}，${names}还有免费次数，联系作者开通（QQ442309942）`
+  return `${head}，${names}还有免费次数，联系作者开通（QQ442309942）${suffix}`
 }
 
 /**
@@ -240,6 +275,11 @@ export async function claimParseQuota(
     return null
   }
   let user = await store.getUser(input.uid)
+  if (user && !user.shortId) {
+    // Backfill so quota/ban popups can show the redeem id; never block a
+    // parse on it (the popup simply omits the id if this fails).
+    user = await ensureShortId(store, user).catch(() => user!)
+  }
   if (!user) {
     if (enforce) throw new AppError('UID_INVALID', VERSION_DISABLED_MESSAGE, 403)
     // Record the anomaly without logging the (possibly forged) uid itself.
@@ -252,7 +292,11 @@ export async function claimParseQuota(
     const unlimited = inFreeWindow || isUnlimited(user, input.now)
     if (enforce && user.status === 'banned') {
       await store.touchActivity(user.uid, activity).catch(() => {})
-      throw new AppError('UID_BANNED', '该账号已被封禁，如有疑问请联系作者（QQ442309942）', 403)
+      throw new AppError(
+        'UID_BANNED',
+        `该账号已被封禁，如有疑问请联系作者（QQ442309942）${user.shortId ? `。你的编号：${user.shortId}` : ''}`,
+        403,
+      )
     }
     const limit = enforce && !unlimited ? dailyLimit(user, input.platform) : null
     if (
@@ -317,7 +361,7 @@ function invalidInput(message: string): AppError {
 async function requireUser(store: UidStore, uid: string): Promise<UidUserRecord> {
   const user = await store.getUser(uid)
   if (!user) throw new AppError('UID_NOT_FOUND', '用户不存在', 404)
-  return user
+  return ensureShortId(store, user).catch(() => user)
 }
 
 async function patchedUser(
@@ -379,7 +423,10 @@ export async function adminListUsers(
   const page = Math.max(1, Math.floor(Number(query.page)) || 1)
   const pageSize = Math.min(100, Math.max(1, Math.floor(Number(query.pageSize)) || 20))
   const { items, total } = await store.listUsers({ q: query.q, status, page, pageSize })
-  return { items: items.map((user) => toPublicUser(user, now)), total, page, pageSize }
+  const ensured = await Promise.all(
+    items.map((user) => ensureShortId(store, user).catch(() => user)),
+  )
+  return { items: ensured.map((user) => toPublicUser(user, now)), total, page, pageSize }
 }
 
 export async function adminGetUser(
@@ -473,4 +520,175 @@ export async function adminSetOwner(
   if (typeof isOwner !== 'boolean') throw invalidInput('isOwner 必须是布尔值')
   await requireUser(store, uid)
   return patchedUser(store, uid, { isOwner }, now)
+}
+
+/* ----------------------------- redeem codes ----------------------------- */
+
+export interface PublicRedeemCode {
+  code: string
+  days: number
+  status: RedeemCodeStatus
+  createdAt: string
+  usedAt: string | null
+  usedByUid: string | null
+  note: string | null
+}
+
+function toPublicCode(record: RedeemCodeRecord): PublicRedeemCode {
+  return {
+    code: record.code,
+    days: record.days,
+    status: record.status,
+    createdAt: new Date(record.createdAt).toISOString(),
+    usedAt: record.usedAt === null ? null : new Date(record.usedAt).toISOString(),
+    usedByUid: record.usedByUid,
+    note: record.note,
+  }
+}
+
+/**
+ * Normalize a buyer-typed code: whitespace stripped, uppercased, and the
+ * DXI- prefix / dashes restored when omitted. Returns null when the shape
+ * cannot be a code at all.
+ */
+export function normalizeRedeemCode(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const compact = value.replace(/\s+/g, '').toUpperCase()
+  const match = /^(?:DXI-?)?([A-HJ-NP-Z2-9]{4})-?([A-HJ-NP-Z2-9]{4})-?([A-HJ-NP-Z2-9]{4})$/.exec(
+    compact,
+  )
+  if (!match) return null
+  return `DXI-${match[1]}-${match[2]}-${match[3]}`
+}
+
+/**
+ * Strict shape check for the parse endpoint: the whole clipboard content
+ * (whitespace stripped) must be exactly a code, so real links never match.
+ */
+export function extractRedeemCode(input: string): string | null {
+  const compact = input.replace(/\s+/g, '').toUpperCase()
+  return /^DXI-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/.test(compact)
+    ? compact
+    : null
+}
+
+export async function adminCreateRedeemCodes(
+  store: UidStore,
+  input: { count: unknown; days: unknown; note?: unknown },
+  now: number,
+): Promise<{ codes: string[]; days: number; count: number }> {
+  const { count, days } = input
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 500) {
+    throw invalidInput('count 必须是 1-500 的整数')
+  }
+  if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > 3650) {
+    throw invalidInput('days 必须是 1-3650 的整数')
+  }
+  let note: string | null = null
+  if (input.note !== undefined && input.note !== null) {
+    if (typeof input.note !== 'string' || input.note.length > 200) {
+      throw invalidInput('note 必须是 200 字以内的字符串')
+    }
+    note = input.note.trim() ? input.note.trim() : null
+  }
+  const codes: string[] = []
+  let guard = 0
+  while (codes.length < count) {
+    if (++guard > count * 10) throw new AppError('CODE_GENERATE_FAILED', '生成失败，请重试', 500)
+    const code = generateRedeemCode()
+    const inserted = await store.insertRedeemCode({
+      code,
+      days,
+      status: 'unused',
+      createdAt: now,
+      usedAt: null,
+      usedByUid: null,
+      note,
+    })
+    if (inserted) codes.push(code)
+  }
+  return { codes, days, count: codes.length }
+}
+
+export async function adminListRedeemCodes(
+  store: UidStore,
+  query: { status?: string; limit?: string; offset?: string },
+) {
+  const status =
+    query.status === 'unused' || query.status === 'used' || query.status === 'disabled'
+      ? query.status
+      : undefined
+  if (query.status && !status) throw invalidInput('status 参数不正确')
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(query.limit)) || 50))
+  const offset = Math.max(0, Math.floor(Number(query.offset)) || 0)
+  const { items, total, stats } = await store.listRedeemCodes({ status, limit, offset })
+  return { items: items.map(toPublicCode), total, stats, limit, offset }
+}
+
+export async function adminDisableRedeemCode(
+  store: UidStore,
+  rawCode: unknown,
+): Promise<PublicRedeemCode> {
+  const code = normalizeRedeemCode(rawCode)
+  if (!code) throw invalidInput('兑换码格式不正确')
+  const existing = await store.getRedeemCode(code)
+  if (!existing) throw new AppError('CODE_NOT_FOUND', '兑换码不存在', 404)
+  if (existing.status === 'used') throw invalidInput('已使用的兑换码不能停用')
+  if (existing.status === 'disabled') return toPublicCode(existing)
+  const disabled = await store.disableRedeemCode(code)
+  return toPublicCode(disabled ?? existing)
+}
+
+/**
+ * Core redeem flow shared by the web page and the shortcut (via parse).
+ * `user` must already be resolved; throws AppError with a buyer-facing
+ * Chinese message on every failure. The code claim is atomic, so the same
+ * code can never extend two accounts.
+ */
+export async function redeemCodeForUser(
+  store: UidStore,
+  user: UidUserRecord,
+  rawCode: unknown,
+  now: number,
+): Promise<{ days: number; expiresAt: string }> {
+  const code = normalizeRedeemCode(rawCode)
+  if (!code) throw new AppError('CODE_INVALID', '兑换码格式不正确，请检查后重试', 400)
+  const record = await store.getRedeemCode(code)
+  if (!record) throw new AppError('CODE_NOT_FOUND', '兑换码不存在，请检查是否复制完整', 404)
+  if (record.status === 'used') {
+    throw new AppError('CODE_USED', '该兑换码已被使用', 409)
+  }
+  if (record.status === 'disabled') {
+    throw new AppError('CODE_DISABLED', '该兑换码已停用，如有疑问请联系作者（QQ442309942）', 409)
+  }
+  if (user.status === 'banned') {
+    throw new AppError('UID_BANNED', '账号已封禁，无法兑换，如有疑问请联系作者（QQ442309942）', 403)
+  }
+  const claimed = await store.claimRedeemCode(code, user.uid, now)
+  if (!claimed) throw new AppError('CODE_USED', '该兑换码已被使用', 409)
+  const extended = await store.extendUserExpiry(user.uid, claimed.days, now)
+  const expiresAt = extended?.expiresAt ?? Math.max(now, user.expiresAt ?? now) + claimed.days * 86400000
+  return { days: claimed.days, expiresAt: new Date(expiresAt).toISOString() }
+}
+
+/**
+ * Web redeem: `id` is the 8-char short id (case-insensitive) or the full
+ * uid (exact, whitespace ignored).
+ */
+export async function redeemById(
+  store: UidStore,
+  input: { id: unknown; code: unknown },
+  now: number,
+): Promise<{ days: number; expiresAt: string }> {
+  const id = typeof input.id === 'string' ? input.id.replace(/\s+/g, '') : ''
+  if (!id) throw new AppError('INVALID_INPUT', '请输入你的编号', 400)
+  let user: UidUserRecord | null = null
+  if (/^[A-HJ-NP-Z2-9]{8}$/i.test(id)) {
+    user = await store.getUserByShortId(id.toUpperCase())
+  }
+  user ??= await store.getUser(id)
+  if (!user) {
+    throw new AppError('UID_NOT_FOUND', '编号不存在，请检查后重试（编号在快捷指令次数用完的弹窗里）', 404)
+  }
+  return redeemCodeForUser(store, user, input.code, now)
 }

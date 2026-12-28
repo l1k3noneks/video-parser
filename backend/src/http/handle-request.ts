@@ -14,8 +14,16 @@ import {
 } from '../utils/response'
 import { enforceRateLimit } from '../utils/rate-limit'
 import { readParseRequest } from '../utils/parse-input'
-import { claimParseQuota, refundParseQuota, type ParseClaim } from '../uid/service'
-import { handleAdmin, handleRegister } from './uid-routes'
+import {
+  claimParseQuota,
+  extractRedeemCode,
+  redeemCodeForUser,
+  refundParseQuota,
+  type ParseClaim,
+} from '../uid/service'
+import { shanghaiDate } from '../uid/store'
+import { handleAdmin, handleRedeem, handleRegister } from './uid-routes'
+import { REDEEM_PAGE_HTML } from './redeem-page'
 import { errorResponse } from '../utils/error-response'
 import { downloadErrorPage } from '../utils/download-error-page'
 import { acceptsParseStream, parseStreamResponse } from '../services/parse-stream'
@@ -97,11 +105,46 @@ async function routeRequest(
     return handleRegister(request, runtime, context)
   }
 
+  if (request.method === 'GET' && url.pathname === '/redeem') {
+    return new Response(REDEEM_PAGE_HTML, {
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+    })
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/redeem') {
+    return handleRedeem(request, runtime, context)
+  }
+
   if (url.pathname === '/api/admin' || url.pathname.startsWith('/api/admin/')) {
     return handleAdmin(request, url, runtime)
   }
 
   return notFoundResponse()
+}
+
+async function handleRedeemViaParse(
+  runtime: ApiRuntime,
+  uid: string | undefined,
+  code: string,
+): Promise<Response> {
+  const popup = (code_: string, message: string) =>
+    jsonResponse({ success: false, error: { code: code_, message } })
+  if (!runtime.uidStore) return popup('REDEEM_UNAVAILABLE', '兑换服务暂时异常，请稍后重试')
+  if (!uid) return popup('UID_REQUIRED', '请使用新版快捷指令兑换（旧版没有编号）')
+  try {
+    const user = await runtime.uidStore.getUser(uid)
+    if (!user) return popup('UID_INVALID', '账号不存在，请使用新版快捷指令兑换')
+    const now = runtime.now?.() ?? Date.now()
+    const { days, expiresAt } = await redeemCodeForUser(runtime.uidStore, user, code, now)
+    return popup(
+      'REDEEM_OK',
+      `兑换成功！已延长${days}天，会员到期：${shanghaiDate(Date.parse(expiresAt))}`,
+    )
+  } catch (error) {
+    if (error instanceof AppError) return popup(error.code, error.message)
+    console.error(JSON.stringify({ event: 'redeem_via_parse_failed' }))
+    return popup('REDEEM_FAILED', '兑换失败，请稍后重试')
+  }
 }
 
 async function handleParse(
@@ -114,6 +157,13 @@ async function handleParse(
   try {
     await enforceRateLimit(runtime, context.clientId, 'parse')
     const { input, uid, device } = await readParseRequest(request)
+    // Redeem codes ride the parse endpoint: the buyer copies a code and runs
+    // the shortcut; the result comes back in error.message, which the
+    // shortcut already pops up. No quota is claimed for a redeem.
+    const redeemCode = extractRedeemCode(input)
+    if (redeemCode) {
+      return handleRedeemViaParse(runtime, uid, redeemCode)
+    }
     // Validate before claiming a quota slot so malformed links never count.
     const sourceUrl = extractUrl(input)
     validateSupportedUrl(sourceUrl)

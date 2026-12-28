@@ -2,6 +2,8 @@ import type {
   ActivityUpdate,
   CityVisit,
   ParsePlatform,
+  RedeemCodeRecord,
+  RedeemCodeStatus,
   UidListQuery,
   UidOverviewCounts,
   UidStatus,
@@ -54,7 +56,17 @@ const SCHEMA_STATEMENTS = [
     note TEXT,
     fingerprints TEXT NOT NULL DEFAULT '[]',
     city_history TEXT NOT NULL DEFAULT '[]',
-    flagged INTEGER NOT NULL DEFAULT 0
+    flagged INTEGER NOT NULL DEFAULT 0,
+    short_id TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS redeem_codes (
+    code TEXT PRIMARY KEY,
+    days INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'unused',
+    created_at INTEGER NOT NULL,
+    used_at INTEGER,
+    used_by_uid TEXT,
+    note TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -70,6 +82,7 @@ const MIGRATION_STATEMENTS = [
   'ALTER TABLE users ADD COLUMN today_douyin_count INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN today_x_count INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN today_instagram_count INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE users ADD COLUMN short_id TEXT',
 ]
 
 const PLATFORM_COUNT_COLUMN: Record<ParsePlatform, string> = {
@@ -108,6 +121,7 @@ const USER_COLUMNS = [
   'fingerprints',
   'city_history',
   'flagged',
+  'short_id',
 ] as const
 
 function textOrNull(value: unknown): string | null {
@@ -148,6 +162,7 @@ function parseCityHistory(value: unknown): CityVisit[] {
 function rowToUser(row: Row): UidUserRecord {
   return {
     uid: String(row.uid),
+    shortId: textOrNull(row.short_id),
     deviceModel: textOrNull(row.device_model),
     deviceName: textOrNull(row.device_name),
     osVersion: textOrNull(row.os_version),
@@ -210,6 +225,7 @@ function userValues(user: UidUserRecord): unknown[] {
     JSON.stringify(user.fingerprints),
     JSON.stringify(user.cityHistory),
     user.flagged ? 1 : 0,
+    user.shortId,
   ]
 }
 
@@ -250,6 +266,7 @@ const ACTIVITY_SET = `
   flagged = ?14`
 
 const PATCH_COLUMNS: Record<keyof UidUserPatch, string> = {
+  shortId: 'short_id',
   expiresAt: 'expires_at',
   bonusCount: 'bonus_count',
   todayDate: 'today_date',
@@ -260,6 +277,20 @@ const PATCH_COLUMNS: Record<keyof UidUserPatch, string> = {
   status: 'status',
   note: 'note',
   isOwner: 'is_owner',
+}
+
+function rowToCode(row: Row): RedeemCodeRecord {
+  return {
+    code: String(row.code),
+    days: numberOr(row.days, 0),
+    status: (row.status === 'used' || row.status === 'disabled'
+      ? row.status
+      : 'unused') as RedeemCodeStatus,
+    createdAt: numberOr(row.created_at, 0),
+    usedAt: typeof row.used_at === 'number' ? row.used_at : null,
+    usedByUid: textOrNull(row.used_by_uid),
+    note: textOrNull(row.note),
+  }
 }
 
 function escapeLike(value: string): string {
@@ -297,6 +328,11 @@ function buildD1UidStore(db: D1DatabaseLike): UidStore {
           if (!(error instanceof Error) || !/duplicate column/i.test(error.message)) throw error
         }
       }
+      // After the short_id migration so pre-existing databases have the
+      // column; NULLs (not-yet-backfilled users) never collide in SQLite.
+      await db
+        .prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_short_id ON users (short_id)')
+        .run()
     })().catch((error: unknown) => {
       schemaReady = undefined
       throw error
@@ -378,6 +414,116 @@ function buildD1UidStore(db: D1DatabaseLike): UidStore {
     async getUser(uid) {
       await ensureSchema()
       const row = await db.prepare('SELECT * FROM users WHERE uid = ?1').bind(uid).first<Row>()
+      return row ? rowToUser(row) : null
+    },
+    async getUserByShortId(shortId) {
+      await ensureSchema()
+      const row = await db
+        .prepare('SELECT * FROM users WHERE short_id = ?1')
+        .bind(shortId)
+        .first<Row>()
+      return row ? rowToUser(row) : null
+    },
+    async insertRedeemCode(record) {
+      await ensureSchema()
+      try {
+        const result = await db
+          .prepare(
+            `INSERT INTO redeem_codes (code, days, status, created_at, used_at, used_by_uid, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+          )
+          .bind(
+            record.code,
+            record.days,
+            record.status,
+            record.createdAt,
+            record.usedAt,
+            record.usedByUid,
+            record.note,
+          )
+          .run()
+        return (result.meta?.changes ?? 0) > 0
+      } catch (error) {
+        if (error instanceof Error && /unique|constraint/i.test(error.message)) return false
+        throw error
+      }
+    },
+    async getRedeemCode(code) {
+      await ensureSchema()
+      const row = await db
+        .prepare('SELECT * FROM redeem_codes WHERE code = ?1')
+        .bind(code)
+        .first<Row>()
+      return row ? rowToCode(row) : null
+    },
+    async listRedeemCodes(query) {
+      await ensureSchema()
+      const statsRow = await db
+        .prepare(
+          `SELECT COUNT(*) AS total,
+             COALESCE(SUM(CASE WHEN status = 'unused' THEN 1 ELSE 0 END), 0) AS unused,
+             COALESCE(SUM(CASE WHEN status = 'used' THEN 1 ELSE 0 END), 0) AS used,
+             COALESCE(SUM(CASE WHEN status = 'disabled' THEN 1 ELSE 0 END), 0) AS disabled
+           FROM redeem_codes`,
+        )
+        .first<Row>()
+      const where = query.status ? 'WHERE status = ?1' : ''
+      const countRow = await db
+        .prepare(`SELECT COUNT(*) AS total FROM redeem_codes ${where}`)
+        .bind(...(query.status ? [query.status] : []))
+        .first<Row>()
+      const limitParam = query.status ? 2 : 1
+      const { results } = await db
+        .prepare(
+          `SELECT * FROM redeem_codes ${where}
+           ORDER BY created_at DESC, code ASC
+           LIMIT ?${limitParam} OFFSET ?${limitParam + 1}`,
+        )
+        .bind(...(query.status ? [query.status] : []), query.limit, query.offset)
+        .all<Row>()
+      return {
+        items: results.map(rowToCode),
+        total: numberOr(countRow?.total, 0),
+        stats: {
+          total: numberOr(statsRow?.total, 0),
+          unused: numberOr(statsRow?.unused, 0),
+          used: numberOr(statsRow?.used, 0),
+          disabled: numberOr(statsRow?.disabled, 0),
+        },
+      }
+    },
+    async disableRedeemCode(code) {
+      await ensureSchema()
+      const row = await db
+        .prepare(
+          `UPDATE redeem_codes SET status = 'disabled'
+           WHERE code = ?1 AND status = 'unused' RETURNING *`,
+        )
+        .bind(code)
+        .first<Row>()
+      return row ? rowToCode(row) : null
+    },
+    async claimRedeemCode(code, uid, now) {
+      await ensureSchema()
+      const row = await db
+        .prepare(
+          `UPDATE redeem_codes SET status = 'used', used_at = ?2, used_by_uid = ?3
+           WHERE code = ?1 AND status = 'unused' RETURNING *`,
+        )
+        .bind(code, now, uid)
+        .first<Row>()
+      return row ? rowToCode(row) : null
+    },
+    async extendUserExpiry(uid, days, now) {
+      await ensureSchema()
+      const row = await db
+        .prepare(
+          `UPDATE users
+           SET expires_at = MAX(COALESCE(expires_at, ?2), ?2) + ?3
+           WHERE uid = ?1 RETURNING *`,
+        )
+        .bind(uid, now, days * 24 * 60 * 60 * 1000)
+        .first<Row>()
       return row ? rowToUser(row) : null
     },
     async tryClaimParse(uid, platform, limit, activity) {
@@ -474,7 +620,7 @@ function buildD1UidStore(db: D1DatabaseLike): UidStore {
         values.push(`%${escapeLike(needle)}%`)
         const param = `?${values.length}`
         conditions.push(
-          `(uid LIKE ${param} ESCAPE '\\' OR device_name LIKE ${param} ESCAPE '\\' OR note LIKE ${param} ESCAPE '\\' OR city LIKE ${param} ESCAPE '\\')`,
+          `(uid LIKE ${param} ESCAPE '\\' OR short_id LIKE ${param} ESCAPE '\\' OR device_name LIKE ${param} ESCAPE '\\' OR note LIKE ${param} ESCAPE '\\' OR city LIKE ${param} ESCAPE '\\')`,
         )
       }
       const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''

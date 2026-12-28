@@ -1,6 +1,9 @@
 import { AppError } from '../errors/app-error'
 import {
   adminAddBonus,
+  adminCreateRedeemCodes,
+  adminDisableRedeemCode,
+  adminListRedeemCodes,
   adminExtendUser,
   adminGetUser,
   adminListUsers,
@@ -10,6 +13,7 @@ import {
   adminSetBanned,
   adminSetNote,
   adminSetOwner,
+  redeemById,
   registerUidUser,
 } from '../uid/service'
 import { cleanDeviceInfo, constantTimeEqual, type UidStore } from '../uid/store'
@@ -150,6 +154,32 @@ export async function handleAdmin(
       return jsonResponse({ success: true, data })
     }
 
+    if (method === 'POST' && path === '/api/admin/codes') {
+      const body = await readJsonObject(request)
+      return jsonResponse({
+        success: true,
+        data: await adminCreateRedeemCodes(
+          store,
+          { count: body.count, days: body.days, note: body.note },
+          now,
+        ),
+      })
+    }
+    if (method === 'GET' && path === '/api/admin/codes') {
+      return jsonResponse({
+        success: true,
+        data: await adminListRedeemCodes(store, {
+          status: url.searchParams.get('status') ?? undefined,
+          limit: url.searchParams.get('limit') ?? undefined,
+          offset: url.searchParams.get('offset') ?? undefined,
+        }),
+      })
+    }
+    if (method === 'POST' && path === '/api/admin/codes/disable') {
+      const body = await readJsonObject(request)
+      return jsonResponse({ success: true, data: await adminDisableRedeemCode(store, body.code) })
+    }
+
     const userMatch = /^\/api\/admin\/users\/([^/]+)(?:\/([a-z-]+))?$/.exec(path)
     if (userMatch) {
       let uid: string
@@ -204,6 +234,52 @@ export async function handleAdmin(
       404,
     )
   } catch (error) {
+    return uidErrorResponse(error)
+  }
+}
+
+/**
+ * Best-effort per-IP failure limiter for the public redeem endpoint.
+ * In-isolate memory only (Workers run many isolates); the code entropy
+ * (~60 bits) is the real defense, this just slows casual probing.
+ */
+const redeemFailures = new Map<string, { count: number; windowStart: number }>()
+const REDEEM_FAILURE_LIMIT = 20
+const REDEEM_FAILURE_WINDOW_MS = 10 * 60 * 1000
+
+/** POST /api/redeem — public (buyer web page), no x-api-key. */
+export async function handleRedeem(
+  request: Request,
+  runtime: ApiRuntime,
+  context: ApiRequestContext,
+): Promise<Response> {
+  const now = nowOf(runtime)
+  const entry = redeemFailures.get(context.clientId)
+  if (entry && now - entry.windowStart < REDEEM_FAILURE_WINDOW_MS && entry.count >= REDEEM_FAILURE_LIMIT) {
+    return jsonResponse(
+      {
+        success: false,
+        error: { code: 'REDEEM_RATE_LIMITED', message: '尝试次数过多，请稍后再试' },
+      },
+      429,
+    )
+  }
+  try {
+    const store = requireStore(runtime)
+    const body = await readJsonObject(request)
+    const data = await redeemById(store, { id: body.id, code: body.code }, now)
+    redeemFailures.delete(context.clientId)
+    return jsonResponse({ success: true, data })
+  } catch (error) {
+    if (error instanceof AppError && error.status < 500) {
+      const current = redeemFailures.get(context.clientId)
+      if (!current || now - current.windowStart >= REDEEM_FAILURE_WINDOW_MS) {
+        redeemFailures.set(context.clientId, { count: 1, windowStart: now })
+      } else {
+        current.count++
+      }
+      if (redeemFailures.size > 10000) redeemFailures.clear()
+    }
     return uidErrorResponse(error)
   }
 }
